@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -42,6 +43,27 @@ impl std::error::Error for ShellError {}
 pub enum LandlockMode {
     Disabled,
     Enabled,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ShellToolArgs {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ShellCallArgs {
+    #[serde(default)]
+    pub commands: Vec<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub max_output_length: Option<u64>,
 }
 
 #[derive(Default)]
@@ -131,10 +153,80 @@ pub fn shell_tool_definition() -> Value {
     })
 }
 
+pub fn parse_shell_call_args(json: &str) -> Result<ShellCallArgs, String> {
+    serde_json::from_str(json).map_err(|e| format!("invalid shell call arguments: {e}"))
+}
+
+pub fn parse_shell_tool_args(json: &str) -> Result<ShellToolArgs, String> {
+    serde_json::from_str(json).map_err(|e| format!("invalid shell tool arguments: {e}"))
+}
+
+pub fn build_shell_call_commands(args: &ShellCallArgs) -> Vec<ShellCommand> {
+    args.commands
+        .iter()
+        .map(|command| ShellCommand {
+            program: "bash".to_string(),
+            args: vec!["-lc".to_string(), command.clone()],
+            cwd: None,
+            env: HashMap::new(),
+        })
+        .collect()
+}
+
+pub fn build_shell_call_output(
+    call_id: &str,
+    out: &ShellOutput,
+    max_output_length: Option<u64>,
+) -> Value {
+    serde_json::json!({
+        "type": "shell_call_output",
+        "call_id": call_id,
+        "max_output_length": max_output_length,
+        "output": [
+            {
+                "stdout": out.stdout,
+                "stderr": out.stderr,
+                "outcome": {
+                    "type": "exit",
+                    "exit_code": out.status
+                }
+            }
+        ]
+    })
+}
+
+pub fn build_shell_tool_output(out: &ShellOutput) -> Value {
+    serde_json::json!({
+        "status": out.status,
+        "stdout": out.stdout,
+        "stderr": out.stderr,
+    })
+}
+
+const MAX_TOOL_OUTPUT_CHARS: usize = 4000;
+const MAX_TOOL_OUTPUT_NOTICE: &str = "\n...<truncated to save tokens>";
+
+pub fn truncate_shell_output(out: ShellOutput) -> ShellOutput {
+    ShellOutput {
+        status: out.status,
+        stdout: truncate_text(out.stdout, MAX_TOOL_OUTPUT_CHARS),
+        stderr: truncate_text(out.stderr, MAX_TOOL_OUTPUT_CHARS),
+    }
+}
+
+fn truncate_text(text: String, max_chars: usize) -> String {
+    if max_chars == 0 || text.len() <= max_chars {
+        return text;
+    }
+    let mut truncated = text[..max_chars].to_string();
+    truncated.push_str(MAX_TOOL_OUTPUT_NOTICE);
+    truncated
+}
+
 #[cfg(target_os = "linux")]
 fn apply_landlock(
     cmd: &mut Command,
-    command: &ShellCommand,
+    _command: &ShellCommand,
     sandbox_paths: &[PathBuf],
     landlock_mode: LandlockMode,
 ) -> Result<(), ShellError> {

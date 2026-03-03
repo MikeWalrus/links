@@ -1,8 +1,11 @@
-use crate::provider::{ModelRequest, ModelResponse, ModelRouter, ModelRouterError};
+use crate::provider::{ModelRequest, ModelRouter, ModelRouterError, ToolCall};
 use crate::task::{TaskDefinition, TaskInput};
-use crate::tools::shell::{LandlockMode, ShellCommand, ShellError, ShellOutput, ShellTool};
-use serde::Deserialize;
-use serde::Serialize;
+use crate::tools::shell::{
+    build_shell_call_commands, build_shell_call_output, build_shell_tool_output,
+    parse_shell_call_args, parse_shell_tool_args, truncate_shell_output, LandlockMode,
+    ShellCommand, ShellError, ShellOutput, ShellTool,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
@@ -13,27 +16,6 @@ pub struct AgentContext {
     max_chars: usize,
     items: Vec<Value>,
     total_chars: usize,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct ShellToolArgs {
-    program: String,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    cwd: Option<String>,
-    #[serde(default)]
-    env: HashMap<String, String>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct ShellCallArgs {
-    #[serde(default)]
-    commands: Vec<String>,
-    #[serde(default)]
-    timeout_ms: Option<u64>,
-    #[serde(default)]
-    max_output_length: Option<u64>,
 }
 
 impl AgentContext {
@@ -153,6 +135,12 @@ pub enum AgentError {
     Validation(String),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ToolAction {
+    Continue,
+    Break,
+}
+
 impl Display for AgentError {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -169,9 +157,6 @@ pub struct AgentEngine {
     router: ModelRouter,
     shell: ShellTool,
 }
-
-const MAX_TOOL_OUTPUT_CHARS: usize = 4000;
-const MAX_TOOL_OUTPUT_NOTICE: &str = "\n...<truncated to save tokens>";
 
 impl AgentEngine {
     pub fn new(router: ModelRouter) -> Self {
@@ -204,10 +189,10 @@ impl AgentEngine {
         mut on_event: F,
     ) -> Result<AgentResult, AgentError> {
         let mut shell_outputs = Vec::new();
-        for command in req.shell_commands {
+        for command in &req.shell_commands {
             let out = self
                 .shell
-                .execute(command, &req.sandbox_paths, req.landlock_mode)
+                .execute(command.clone(), &req.sandbox_paths, req.landlock_mode)
                 .map_err(AgentError::Shell)?;
             shell_outputs.push(truncate_shell_output(out));
         }
@@ -255,7 +240,7 @@ impl AgentEngine {
             }));
         }
         let mut input_items: Vec<Value> = Vec::new();
-        let mut final_response: Option<ModelResponse> = None;
+        let mut final_text: Option<String> = None;
         let mut final_output: Option<Value> = None;
         let mut used_result_tool = false;
         let mut tool_rounds = 0u32;
@@ -304,11 +289,11 @@ impl AgentEngine {
             if response.tool_calls.is_empty() {
                 if let Some(text) = response.output_text.clone() {
                     on_event(AgentEvent::Response {
-                        output_text: text,
+                        output_text: text.clone(),
                         payload: Some(response_payload_text.clone()),
                     });
+                    final_text = Some(text);
                 }
-                final_response = Some(response);
                 break;
             }
 
@@ -332,122 +317,25 @@ impl AgentEngine {
             for call in response.tool_calls {
                 if let Some(result_tool_name) = req.task.result_tool_name() {
                     if call.name == result_tool_name {
-                        on_event(AgentEvent::ToolCall {
-                            name: call.name.clone(),
-                            call_id: call.call_id.clone(),
-                            arguments: call.arguments.clone(),
-                        });
-
-                        let output: Value = match serde_json::from_str(&call.arguments) {
-                            Ok(value) => value,
-                            Err(e) => {
-                                let message =
-                                    format!("invalid {} arguments: {e}", result_tool_name);
-                                let payload = serde_json::json!({
-                                    "type": "function_call_output",
-                                    "call_id": call.call_id,
-                                    "error": message,
-                                });
-                                let payload_text = serde_json::to_string_pretty(&payload)
-                                    .unwrap_or_else(|_| payload.to_string());
-                                on_event(AgentEvent::ToolResult {
-                                    call_id: call.call_id.clone(),
-                                    status: 1,
-                                    stdout: String::new(),
-                                    stderr: format!("invalid {} arguments: {e}", result_tool_name),
-                                    payload: payload_text.clone(),
-                                });
-                                let tool_output_item = serde_json::json!({
-                                    "type": "function_call_output",
-                                    "id": format!("fco_{}", call.id),
-                                    "call_id": call.call_id,
-                                    "output": payload.to_string(),
-                                });
-                                new_items.push(tool_output_item);
-                                input_items.extend(new_items.clone());
-                                continue;
-                            }
-                        };
-
-                        if let Err(err) = req.task.validate_output(&output) {
-                            let payload = serde_json::json!({
-                                "type": "function_call_output",
-                                "call_id": call.call_id,
-                                "error": err,
-                            });
-                            let payload_text = serde_json::to_string_pretty(&payload)
-                                .unwrap_or_else(|_| payload.to_string());
-                            on_event(AgentEvent::ToolResult {
-                                call_id: call.call_id.clone(),
-                                status: 1,
-                                stdout: String::new(),
-                                stderr: payload["error"]
-                                    .as_str()
-                                    .unwrap_or("validation failed")
-                                    .to_string(),
-                                payload: payload_text.clone(),
-                            });
-                            let tool_output_item = serde_json::json!({
-                                "type": "function_call_output",
-                                "id": format!("fco_{}", call.id),
-                                "call_id": call.call_id,
-                                "output": payload.to_string(),
-                            });
-                            new_items.push(tool_output_item);
-                            input_items.extend(new_items.clone());
-                            continue;
+                        match self.handle_result_tool_call(
+                            result_tool_name,
+                            req.task,
+                            &call,
+                            &mut on_event,
+                            &mut new_items,
+                            &mut input_items,
+                            &mut final_output,
+                            &mut final_text,
+                            &mut used_result_tool,
+                        )? {
+                            ToolAction::Continue => continue,
+                            ToolAction::Break => break 'tool_loop,
                         }
-
-                        let output_text = serde_json::to_string_pretty(&output)
-                            .unwrap_or_else(|_| "{}".to_string());
-                        on_event(AgentEvent::Response {
-                            output_text: output_text.clone(),
-                            payload: None,
-                        });
-
-                        let tool_output_item = serde_json::json!({
-                            "type": "function_call_output",
-                            "id": format!("fco_{}", call.id),
-                            "call_id": call.call_id,
-                            "output": output.to_string(),
-                        });
-                        new_items.push(tool_output_item);
-                        input_items.extend(new_items);
-                        used_result_tool = true;
-                        final_output = Some(output.clone());
-
-                        final_response = Some(ModelResponse {
-                            output_text: Some(output_text),
-                            tool_calls: Vec::new(),
-                            request_payload: serde_json::json!({
-                                "type": "function_call",
-                                "name": call.name,
-                                "arguments": output,
-                            }),
-                            raw: serde_json::json!({
-                                "type": "function_call",
-                                "name": call.name,
-                                "arguments": output
-                            }),
-                        });
-                        break 'tool_loop;
                     }
                 }
 
                 if call.name != "shell" {
-                    let message = format!("unknown tool requested: {}", call.name);
-                    on_event(AgentEvent::ToolResult {
-                        call_id: call.call_id.clone(),
-                        status: 1,
-                        stdout: String::new(),
-                        stderr: message.clone(),
-                        payload: serde_json::json!({
-                            "type": "function_call_output",
-                            "call_id": call.call_id,
-                            "error": message,
-                        })
-                        .to_string(),
-                    });
+                    self.handle_unknown_tool_call(&call, &mut on_event);
                     continue;
                 }
 
@@ -457,97 +345,20 @@ impl AgentEngine {
                     arguments: call.arguments.clone(),
                 });
 
-                if call.tool_type == "shell" {
-                    let args: ShellCallArgs =
-                        serde_json::from_str(&call.arguments).map_err(|e| {
-                            AgentError::Validation(format!("invalid shell call arguments: {e}"))
-                        })?;
-                    for command in args.commands {
-                        let command = ShellCommand {
-                            program: "bash".to_string(),
-                            args: vec!["-lc".to_string(), command],
-                            cwd: None,
-                            env: HashMap::new(),
-                        };
-                        let out = self
-                            .shell
-                            .execute(command, &req.sandbox_paths, req.landlock_mode)
-                            .map_err(AgentError::Shell)?;
-                        let out = truncate_shell_output(out);
-                        shell_outputs.push(out.clone());
-
-                        let output_payload = serde_json::json!({
-                            "type": "shell_call_output",
-                            "call_id": call.call_id,
-                            "max_output_length": args.max_output_length,
-                            "output": [
-                                {
-                                    "stdout": out.stdout,
-                                    "stderr": out.stderr,
-                                    "outcome": {
-                                        "type": "exit",
-                                        "exit_code": out.status
-                                    }
-                                }
-                            ]
-                        });
-                        let payload_text = serde_json::to_string_pretty(&output_payload)
-                            .unwrap_or_else(|_| output_payload.to_string());
-                        on_event(AgentEvent::ToolResult {
-                            call_id: call.call_id.clone(),
-                            status: out.status,
-                            stdout: out.stdout.clone(),
-                            stderr: out.stderr.clone(),
-                            payload: payload_text.clone(),
-                        });
-                        new_items.push(output_payload);
-                    }
-                } else {
-                    let args: ShellToolArgs =
-                        serde_json::from_str(&call.arguments).map_err(|e| {
-                            AgentError::Validation(format!("invalid shell tool arguments: {e}"))
-                        })?;
-                    let command = ShellCommand {
-                        program: args.program,
-                        args: args.args,
-                        cwd: args.cwd.map(PathBuf::from),
-                        env: args.env,
-                    };
-                    let out = self
-                        .shell
-                        .execute(command, &req.sandbox_paths, req.landlock_mode)
-                        .map_err(AgentError::Shell)?;
-                    let out = truncate_shell_output(out);
-                    shell_outputs.push(out.clone());
-
-                    let output_payload = serde_json::json!({
-                        "status": out.status,
-                        "stdout": out.stdout,
-                        "stderr": out.stderr,
-                    });
-                    let payload_text = serde_json::to_string_pretty(&output_payload)
-                        .unwrap_or_else(|_| output_payload.to_string());
-                    on_event(AgentEvent::ToolResult {
-                        call_id: call.call_id.clone(),
-                        status: out.status,
-                        stdout: out.stdout.clone(),
-                        stderr: out.stderr.clone(),
-                        payload: payload_text.clone(),
-                    });
-                    new_items.push(serde_json::json!({
-                        "type": "function_call_output",
-                        "id": format!("fco_{}", call.id),
-                        "call_id": call.call_id,
-                        "output": output_payload.to_string(),
-                    }));
-                }
+                self.handle_shell_tool_call(
+                    &req,
+                    &call,
+                    &mut on_event,
+                    &mut new_items,
+                    &mut shell_outputs,
+                )?;
             }
 
             input_items.extend(new_items);
             tool_rounds += 1;
         }
 
-        if final_response.is_none() {
+        if final_output.is_none() && final_text.is_none() {
             let err_msg = format!(
                 "model did not return a final response in {} rounds",
                 max_tool_rounds
@@ -558,7 +369,6 @@ impl AgentEngine {
             return Err(AgentError::Validation(err_msg));
         }
 
-        let mut content: Option<String> = None;
         let output = if let Some(output) = final_output.clone() {
             output
         } else if req.task.result_tool_name().is_some() {
@@ -566,13 +376,9 @@ impl AgentEngine {
                 "model did not return a result tool call".to_string(),
             ));
         } else {
-            let content_text = final_response
-                .as_ref()
-                .and_then(|resp| resp.output_text.clone())
-                .ok_or_else(|| {
-                    AgentError::Validation("model response missing output text".to_string())
-                })?;
-            content = Some(content_text.clone());
+            let content_text = final_text.clone().ok_or_else(|| {
+                AgentError::Validation("model response missing output text".to_string())
+            })?;
             let output: Value = serde_json::from_str(&content_text).map_err(|e| {
                 let max_len = 2000usize;
                 let mut snippet = content_text.clone();
@@ -595,7 +401,7 @@ impl AgentEngine {
         updated_items.extend(input_items);
         let mut updated_items = dedupe_items_by_id(updated_items);
         if !used_result_tool {
-            let content = content.ok_or_else(|| {
+            let content = final_text.clone().ok_or_else(|| {
                 AgentError::Validation("model response missing output text".to_string())
             })?;
             updated_items.push(serde_json::json!({
@@ -614,21 +420,184 @@ impl AgentEngine {
             shell_outputs,
         })
     }
-}
 
-fn truncate_shell_output(out: ShellOutput) -> ShellOutput {
-    ShellOutput {
-        status: out.status,
-        stdout: truncate_text(out.stdout, MAX_TOOL_OUTPUT_CHARS),
-        stderr: truncate_text(out.stderr, MAX_TOOL_OUTPUT_CHARS),
-    }
-}
+    fn handle_result_tool_call<T: TaskDefinition, F: FnMut(AgentEvent)>(
+        &self,
+        result_tool_name: &str,
+        task: &T,
+        call: &ToolCall,
+        on_event: &mut F,
+        new_items: &mut Vec<Value>,
+        input_items: &mut Vec<Value>,
+        final_output: &mut Option<Value>,
+        final_text: &mut Option<String>,
+        used_result_tool: &mut bool,
+    ) -> Result<ToolAction, AgentError> {
+        on_event(AgentEvent::ToolCall {
+            name: call.name.clone(),
+            call_id: call.call_id.clone(),
+            arguments: call.arguments.clone(),
+        });
 
-fn truncate_text(text: String, max_chars: usize) -> String {
-    if max_chars == 0 || text.len() <= max_chars {
-        return text;
+        let output: Value = match serde_json::from_str(&call.arguments) {
+            Ok(value) => value,
+            Err(e) => {
+                let message = format!("invalid {} arguments: {e}", result_tool_name);
+                let payload = serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": call.call_id,
+                    "error": message,
+                });
+                let payload_text =
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+                on_event(AgentEvent::ToolResult {
+                    call_id: call.call_id.clone(),
+                    status: 1,
+                    stdout: String::new(),
+                    stderr: format!("invalid {} arguments: {e}", result_tool_name),
+                    payload: payload_text.clone(),
+                });
+                let tool_output_item = serde_json::json!({
+                    "type": "function_call_output",
+                    "id": format!("fco_{}", call.id),
+                    "call_id": call.call_id,
+                    "output": payload.to_string(),
+                });
+                new_items.push(tool_output_item);
+                input_items.extend(new_items.clone());
+                return Ok(ToolAction::Continue);
+            }
+        };
+
+        if let Err(err) = task.validate_output(&output) {
+            let payload = serde_json::json!({
+                "type": "function_call_output",
+                "call_id": call.call_id,
+                "error": err,
+            });
+            let payload_text =
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+            on_event(AgentEvent::ToolResult {
+                call_id: call.call_id.clone(),
+                status: 1,
+                stdout: String::new(),
+                stderr: payload["error"]
+                    .as_str()
+                    .unwrap_or("validation failed")
+                    .to_string(),
+                payload: payload_text.clone(),
+            });
+            let tool_output_item = serde_json::json!({
+                "type": "function_call_output",
+                "id": format!("fco_{}", call.id),
+                "call_id": call.call_id,
+                "output": payload.to_string(),
+            });
+            new_items.push(tool_output_item);
+            input_items.extend(new_items.clone());
+            return Ok(ToolAction::Continue);
+        }
+
+        let output_text =
+            serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".to_string());
+        on_event(AgentEvent::Response {
+            output_text: output_text.clone(),
+            payload: None,
+        });
+
+        let tool_output_item = serde_json::json!({
+            "type": "function_call_output",
+            "id": format!("fco_{}", call.id),
+            "call_id": call.call_id,
+            "output": output.to_string(),
+        });
+        new_items.push(tool_output_item);
+        input_items.extend(new_items.clone());
+        *used_result_tool = true;
+        *final_output = Some(output);
+        *final_text = Some(output_text);
+        Ok(ToolAction::Break)
     }
-    let mut truncated = text[..max_chars].to_string();
-    truncated.push_str(MAX_TOOL_OUTPUT_NOTICE);
-    truncated
+
+    fn handle_unknown_tool_call<F: FnMut(AgentEvent)>(&self, call: &ToolCall, on_event: &mut F) {
+        let message = format!("unknown tool requested: {}", call.name);
+        on_event(AgentEvent::ToolResult {
+            call_id: call.call_id.clone(),
+            status: 1,
+            stdout: String::new(),
+            stderr: message.clone(),
+            payload: serde_json::json!({
+                "type": "function_call_output",
+                "call_id": call.call_id,
+                "error": message,
+            })
+            .to_string(),
+        });
+    }
+
+    fn handle_shell_tool_call<T: TaskDefinition, F: FnMut(AgentEvent)>(
+        &self,
+        req: &AgentRequest<'_, T>,
+        call: &ToolCall,
+        on_event: &mut F,
+        new_items: &mut Vec<Value>,
+        shell_outputs: &mut Vec<ShellOutput>,
+    ) -> Result<(), AgentError> {
+        if call.tool_type == "shell" {
+            let args = parse_shell_call_args(&call.arguments).map_err(AgentError::Validation)?;
+            for command in build_shell_call_commands(&args) {
+                let out = self
+                    .shell
+                    .execute(command, &req.sandbox_paths, req.landlock_mode)
+                    .map_err(AgentError::Shell)?;
+                let out = truncate_shell_output(out);
+                shell_outputs.push(out.clone());
+
+                let output_payload =
+                    build_shell_call_output(&call.call_id, &out, args.max_output_length);
+                let payload_text = serde_json::to_string_pretty(&output_payload)
+                    .unwrap_or_else(|_| output_payload.to_string());
+                on_event(AgentEvent::ToolResult {
+                    call_id: call.call_id.clone(),
+                    status: out.status,
+                    stdout: out.stdout.clone(),
+                    stderr: out.stderr.clone(),
+                    payload: payload_text.clone(),
+                });
+                new_items.push(output_payload);
+            }
+        } else {
+            let args = parse_shell_tool_args(&call.arguments).map_err(AgentError::Validation)?;
+            let command = ShellCommand {
+                program: args.program,
+                args: args.args,
+                cwd: args.cwd.map(PathBuf::from),
+                env: args.env,
+            };
+            let out = self
+                .shell
+                .execute(command, &req.sandbox_paths, req.landlock_mode)
+                .map_err(AgentError::Shell)?;
+            let out = truncate_shell_output(out);
+            shell_outputs.push(out.clone());
+
+            let output_payload = build_shell_tool_output(&out);
+            let payload_text = serde_json::to_string_pretty(&output_payload)
+                .unwrap_or_else(|_| output_payload.to_string());
+            on_event(AgentEvent::ToolResult {
+                call_id: call.call_id.clone(),
+                status: out.status,
+                stdout: out.stdout.clone(),
+                stderr: out.stderr.clone(),
+                payload: payload_text.clone(),
+            });
+            new_items.push(serde_json::json!({
+                "type": "function_call_output",
+                "id": format!("fco_{}", call.id),
+                "call_id": call.call_id,
+                "output": output_payload.to_string(),
+            }));
+        }
+        Ok(())
+    }
 }

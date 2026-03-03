@@ -13,5 +13,7 @@ pub use provider::{
 };
 pub use task::{TaskDefinition, TaskInput};
 pub use tools::shell::{
-    shell_tool_definition, LandlockMode, ShellCommand, ShellError, ShellOutput, ShellTool,
+    build_shell_call_commands, build_shell_call_output, build_shell_tool_output,
+    parse_shell_call_args, parse_shell_tool_args, shell_tool_definition, truncate_shell_output,
+    LandlockMode, ShellCallArgs, ShellCommand, ShellError, ShellOutput, ShellTool, ShellToolArgs,
 };
