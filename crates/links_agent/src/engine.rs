@@ -302,7 +302,7 @@ impl AgentEngine {
             let tool_choice = req
                 .task
                 .tool_choice(req.task.provider_route())
-                .unwrap_or_else(|| serde_json::json!("auto"));
+                .unwrap_or_else(|| serde_json::Value::String("auto".to_string()));
 
             let mut model_input_items = context.items();
             model_input_items.extend(current_turn_items.clone());

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::schema::{schemars_parameters, tool_definition_value, ToolDefinition};
+use crate::schema::{schemars_parameters, ToolDefinition};
 
 #[cfg(target_os = "linux")]
 use landlock::{
@@ -139,14 +139,14 @@ impl ShellTool {
     }
 }
 
-pub fn shell_tool_definition() -> Value {
-    tool_definition_value(ToolDefinition {
+pub fn shell_tool_definition() -> ToolDefinition {
+    ToolDefinition {
         tool_type: "function",
         name: "shell".to_string(),
         description: "Run a shell command on the host system and return stdout/stderr. Keep output short to save tokens (use pipes like head/tail/grep and read only what you need).".to_string(),
         strict: None,
         parameters: schemars_parameters::<ShellToolArgs>(),
-    })
+    }
 }
 
 pub fn parse_shell_call_args(json: &str) -> Result<ShellCallArgs, String> {

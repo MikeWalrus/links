@@ -1,3 +1,4 @@
+use crate::schema::ToolDefinition;
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -20,7 +21,7 @@ pub trait TaskDefinition: Send + Sync {
     fn system_prompt(&self) -> String;
     fn instruction(&self, input: &TaskInput) -> String;
     fn validate_output(&self, output: &Value) -> Result<(), String>;
-    fn tool_definitions(&self) -> Vec<Value> {
+    fn tool_definitions(&self) -> Vec<ToolDefinition> {
         Vec::new()
     }
     fn tool_choice(&self, _provider_route: Option<&str>) -> Option<Value> {

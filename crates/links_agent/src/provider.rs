@@ -1,8 +1,65 @@
+use crate::schema::{tool_definition_value, ToolDefinition};
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
 use std::sync::Arc;
 use std::time::Duration;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum MessageRole {
+    System,
+    User,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum MessageContent {
+    InputText { text: String },
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct MessageItem {
+    #[serde(rename = "type")]
+    item_type: &'static str,
+    role: MessageRole,
+    content: Vec<MessageContent>,
+}
+
+fn message_item_value(role: MessageRole, content: MessageContent) -> Value {
+    serde_json::to_value(MessageItem {
+        item_type: "message",
+        role,
+        content: vec![content],
+    })
+    .unwrap_or(Value::Null)
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct RequestBody {
+    model: String,
+    input: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<Value>,
+}
+
+fn build_request_body(
+    model: String,
+    input: Vec<Value>,
+    tools: Option<Vec<Value>>,
+    tool_choice: Option<Value>,
+) -> Value {
+    serde_json::to_value(RequestBody {
+        model,
+        input,
+        tools,
+        tool_choice,
+    })
+    .unwrap_or(Value::Null)
+}
 
 #[derive(Clone, Debug)]
 pub struct ModelRequest {
@@ -10,7 +67,7 @@ pub struct ModelRequest {
     pub system_prompt: String,
     pub instruction: String,
     pub input_items: Vec<Value>,
-    pub tools: Vec<Value>,
+    pub tools: Vec<ToolDefinition>,
     pub tool_choice: Option<Value>,
 }
 
@@ -309,7 +366,7 @@ impl ModelProvider for OpenRouterProvider {
                         let action = item
                             .get("action")
                             .cloned()
-                            .unwrap_or_else(|| serde_json::json!({}));
+                            .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
                         let arguments = action.to_string();
                         tool_calls.push(ToolCall {
                             id,
@@ -353,39 +410,57 @@ impl OpenAIProvider {
 
         let mut input = Vec::new();
         if !system_prompt.trim().is_empty() {
-            input.push(serde_json::json!({
-                "type": "message",
-                "role": "system",
-                "content": [
-                    {"type": "input_text", "text": system_prompt}
-                ]
-            }));
+            input.push(message_item_value(
+                MessageRole::System,
+                MessageContent::InputText {
+                    text: system_prompt,
+                },
+            ));
         }
         if !request.instruction.trim().is_empty() {
-            input.push(serde_json::json!({
-                "type": "message",
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": request.instruction}
-                ]
-            }));
+            input.push(message_item_value(
+                MessageRole::User,
+                MessageContent::InputText {
+                    text: request.instruction.clone(),
+                },
+            ));
         }
         if !request.input_items.is_empty() {
             input.extend(request.input_items.clone());
         }
 
-        let mut body = serde_json::json!({
-            "model": request.model,
-            "input": input
-        });
-        if !request.tools.is_empty() {
-            body["tools"] = serde_json::Value::Array(request.tools.clone());
-            if let Some(choice) = request.tool_choice.clone() {
-                body["tool_choice"] = choice;
-            }
-        }
-        body
+        let tools = if request.tools.is_empty() {
+            None
+        } else {
+            Some(
+                request
+                    .tools
+                    .iter()
+                    .cloned()
+                    .map(tool_definition_value)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let tool_choice = if tools.is_some() {
+            request.tool_choice.clone()
+        } else {
+            None
+        };
+        build_request_body(request.model.clone(), input, tools, tool_choice)
     }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ShellToolOverride {
+    #[serde(rename = "type")]
+    tool_type: &'static str,
+    environment: ShellEnvironment,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ShellEnvironment {
+    #[serde(rename = "type")]
+    env_type: &'static str,
 }
 
 impl OpenRouterProvider {
@@ -394,49 +469,48 @@ impl OpenRouterProvider {
 
         let mut input = Vec::new();
         if !system_prompt.trim().is_empty() {
-            input.push(serde_json::json!({
-                "type": "message",
-                "role": "system",
-                "content": [
-                    {"type": "input_text", "text": system_prompt}
-                ]
-            }));
+            input.push(message_item_value(
+                MessageRole::System,
+                MessageContent::InputText {
+                    text: system_prompt,
+                },
+            ));
         }
         if !request.instruction.trim().is_empty() {
-            input.push(serde_json::json!({
-                "type": "message",
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": request.instruction}
-                ]
-            }));
+            input.push(message_item_value(
+                MessageRole::User,
+                MessageContent::InputText {
+                    text: request.instruction.clone(),
+                },
+            ));
         }
         if !request.input_items.is_empty() {
             input.extend(request.input_items.clone());
         }
 
-        let mut body = serde_json::json!({
-            "model": request.model,
-            "input": input
-        });
-        if !request.tools.is_empty() {
+        let tools = if request.tools.is_empty() {
+            None
+        } else {
             let mut tools = Vec::new();
             for tool in request.tools.iter() {
-                if tool.get("name").and_then(|v| v.as_str()) == Some("shell") {
-                    tools.push(serde_json::json!({
-                        "type": "shell",
-                        "environment": {"type": "local"}
-                    }));
+                if tool.name == "shell" {
+                    let override_payload = ShellToolOverride {
+                        tool_type: "shell",
+                        environment: ShellEnvironment { env_type: "local" },
+                    };
+                    tools.push(serde_json::to_value(override_payload).unwrap_or(Value::Null));
                 } else {
-                    tools.push(tool.clone());
+                    tools.push(tool_definition_value(tool.clone()));
                 }
             }
-            body["tools"] = serde_json::Value::Array(tools);
-            if let Some(choice) = request.tool_choice.clone() {
-                body["tool_choice"] = choice;
-            }
-        }
-        body
+            Some(tools)
+        };
+        let tool_choice = if tools.is_some() {
+            request.tool_choice.clone()
+        } else {
+            None
+        };
+        build_request_body(request.model.clone(), input, tools, tool_choice)
     }
 }
 

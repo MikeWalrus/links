@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 use js_sys::Function;
+use serde::Serialize;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -38,6 +39,20 @@ struct QueuedAgentTask {
     req_task: String,
     instruction: String,
     sentence_text: String,
+    line_start: usize,
+    col_start: usize,
+    line_end: usize,
+    col_end: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct AgentNetworkRequestPayload {
+    request_id: u64,
+    task_type: String,
+    model: String,
+    system_prompt: String,
+    instruction: String,
+    selected_text: String,
     line_start: usize,
     col_start: usize,
     line_end: usize,
@@ -1215,20 +1230,20 @@ pub fn App() -> Element {
                                             let mut agent_detail_content = agent_detail_content;
                                             let req_snapshot = req.clone();
                                             move |_| {
-                                                let payload = serde_json::json!({
-                                                    "request_id": req_snapshot.id,
-                                                    "task_type": req_snapshot.task_type,
-                                                    "model": req_snapshot.model,
-                                                    "system_prompt": req_snapshot.system_prompt,
-                                                    "instruction": req_snapshot.instruction,
-                                                    "selected_text": req_snapshot.selection_text,
-                                                    "line_start": req_snapshot.line_start,
-                                                    "col_start": req_snapshot.col_start,
-                                                    "line_end": req_snapshot.line_end,
-                                                    "col_end": req_snapshot.col_end
-                                                });
+                                                let payload = AgentNetworkRequestPayload {
+                                                    request_id: req_snapshot.id,
+                                                    task_type: req_snapshot.task_type.clone(),
+                                                    model: req_snapshot.model.clone(),
+                                                    system_prompt: req_snapshot.system_prompt.clone(),
+                                                    instruction: req_snapshot.instruction.clone(),
+                                                    selected_text: req_snapshot.selection_text.clone(),
+                                                    line_start: req_snapshot.line_start,
+                                                    col_start: req_snapshot.col_start,
+                                                    line_end: req_snapshot.line_end,
+                                                    col_end: req_snapshot.col_end,
+                                                };
                                                 let content = serde_json::to_string_pretty(&payload)
-                                                    .unwrap_or_else(|_| payload.to_string());
+                                                    .unwrap_or_else(|_| "{}".to_string());
                                                 agent_detail_title.set("Network request".to_string());
                                                 agent_detail_content.set(content);
                                             }
