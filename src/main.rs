@@ -6,6 +6,7 @@ mod config;
 mod js_bridge;
 mod server;
 mod styles;
+mod task_specs;
 mod text;
 mod types;
 mod util;
