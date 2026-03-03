@@ -178,3 +178,15 @@ pub struct SentenceExtractionOutput {
     pub line_end: usize,
     pub col_end: usize,
 }
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LinkDiscoveryOutput {
+    pub links: Vec<LinkDiscoveryItem>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LinkDiscoveryItem {
+    pub url: String,
+    pub reason: String,
+    pub confidence: Option<f64>,
+}

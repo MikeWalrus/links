@@ -28,8 +28,8 @@ use crate::text::{
 };
 use crate::types::{
     AgentChatItem, AgentEventsResponse, AgentHighlightSpan, AgentLogEntry, AgentRequest,
-    AgentRequestStatus, AgentServerRequest, ClickPayload, PageSentenceModel, SelectionLineColumns,
-    SentenceExtractionOutput,
+    AgentRequestStatus, AgentServerRequest, ClickPayload, LinkDiscoveryOutput, PageSentenceModel,
+    SelectionLineColumns, SentenceExtractionOutput,
 };
 use crate::util::{js_error_message, language_for_path, now_ms, short_path_label};
 
@@ -431,67 +431,58 @@ pub fn App() -> Element {
                             Some(req_id),
                         ) = (event, *active_request_id.read())
                         {
-                            if let Ok(output_json) =
-                                serde_json::from_str::<serde_json::Value>(output_text)
-                            {
-                                let mut requests = agent_requests.read().clone();
-                                if let Some(req) = requests.iter_mut().find(|r| r.id == req_id) {
-                                    let mut resolved_spans: Vec<AgentHighlightSpan> = Vec::new();
-                                    let mut links_count = 0usize;
-                                    if req.task_type == "sentence_extraction" {
-                                        if let Ok(out) =
-                                            serde_json::from_value::<SentenceExtractionOutput>(
-                                                output_json.clone(),
+                            let mut requests = agent_requests.read().clone();
+                            if let Some(req) = requests.iter_mut().find(|r| r.id == req_id) {
+                                let mut resolved_spans: Vec<AgentHighlightSpan> = Vec::new();
+                                let mut links_count = 0usize;
+                                if req.task_type == "sentence_extraction" {
+                                    if let Ok(out) = serde_json::from_str::<SentenceExtractionOutput>(
+                                        output_text,
+                                    ) {
+                                        resolved_spans =
+                                            js_resolve_agent_selection_to_highlights(
+                                                out.line_start,
+                                                out.col_start,
+                                                out.line_end,
+                                                out.col_end,
+                                                out.display_sentence.clone(),
                                             )
-                                        {
-                                            resolved_spans =
-                                                js_resolve_agent_selection_to_highlights(
-                                                    out.line_start,
-                                                    out.col_start,
-                                                    out.line_end,
-                                                    out.col_end,
-                                                    out.display_sentence.clone(),
-                                                )
+                                            .ok()
+                                            .and_then(|v| {
+                                                serde_wasm_bindgen::from_value::<
+                                                    Vec<AgentHighlightSpan>,
+                                                >(v)
                                                 .ok()
-                                                .and_then(|v| {
-                                                    serde_wasm_bindgen::from_value::<
-                                                        Vec<AgentHighlightSpan>,
-                                                    >(
-                                                        v
-                                                    )
-                                                    .ok()
-                                                })
-                                                .unwrap_or_default();
-                                            for span in &resolved_spans {
-                                                let js_indexes = serde_wasm_bindgen::to_value(
-                                                    &span.token_indexes,
-                                                )
-                                                .unwrap_or(wasm_bindgen::JsValue::NULL);
-                                                js_set_agent_highlighted_token_indexes(
-                                                    span.page, js_indexes,
-                                                );
-                                                let empty_indexes = serde_wasm_bindgen::to_value(
-                                                    &Vec::<usize>::new(),
-                                                )
-                                                .unwrap_or(wasm_bindgen::JsValue::NULL);
-                                                js_set_highlighted_token_indexes(
-                                                    span.page,
-                                                    empty_indexes,
-                                                );
-                                            }
+                                            })
+                                            .unwrap_or_default();
+                                        for span in &resolved_spans {
+                                            let js_indexes =
+                                                serde_wasm_bindgen::to_value(&span.token_indexes)
+                                                    .unwrap_or(wasm_bindgen::JsValue::NULL);
+                                            js_set_agent_highlighted_token_indexes(
+                                                span.page, js_indexes,
+                                            );
+                                            let empty_indexes =
+                                                serde_wasm_bindgen::to_value(&Vec::<usize>::new())
+                                                    .unwrap_or(wasm_bindgen::JsValue::NULL);
+                                            js_set_highlighted_token_indexes(
+                                                span.page,
+                                                empty_indexes,
+                                            );
                                         }
-                                    } else if let Some(arr) =
-                                        output_json.get("links").and_then(|v| v.as_array())
-                                    {
-                                        links_count = arr.len();
                                     }
-                                    req.response = serde_json::to_string_pretty(&output_json)
-                                        .unwrap_or_else(|_| "{}".to_string());
-                                    req.resolved_spans = resolved_spans;
-                                    req.links_count = links_count;
+                                } else if req.task_type == "link_discovery" {
+                                    if let Ok(out) =
+                                        serde_json::from_str::<LinkDiscoveryOutput>(output_text)
+                                    {
+                                        links_count = out.links.len();
+                                    }
                                 }
-                                agent_requests.set(requests);
+                                req.response = output_text.to_string();
+                                req.resolved_spans = resolved_spans;
+                                req.links_count = links_count;
                             }
+                            agent_requests.set(requests);
                         }
 
                         let mut new_items = event_to_chat_items(event, &mut next_id);
