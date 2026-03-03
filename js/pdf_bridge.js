@@ -1,0 +1,886 @@
+// This module uses global `pdfjsLib`.
+// If it's missing, we dynamically load pdf.js from CDN.
+
+const PDFJS_CDN = "https://unpkg.com/pdfjs-dist@3.11.174/build/pdf.min.js";
+const PDFJS_WORKER_CDN = "https://unpkg.com/pdfjs-dist@3.11.174/build/pdf.worker.min.js";
+const HLJS_CDN = "https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js";
+const HLJS_RUST_CDN = "https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/rust.min.js";
+const HLJS_THEME_CDN = "https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/styles/github.min.css";
+const ARTIFACT_WRAP_COLUMN = 110;
+
+const debugState = { enabled: false };
+const highlightState = new Map(); // page -> tokenIndexes[]
+const agentHighlightState = new Map(); // page -> tokenIndexes[]
+const charHighlightState = new Map(); // page -> [{start,end}]
+const agentCharHighlightState = new Map(); // page -> [{start,end}]
+const charBoxesByPage = new Map(); // page -> [{start,end,x,y,width,height}]
+let activeRenderToken = 0;
+const artifactState = {
+  docId: "doc",
+  text: "",
+  index: [],
+};
+
+export function setDebugMode(enabled) {
+  debugState.enabled = !!enabled;
+  const root = document.getElementById("pdf-root");
+  if (root) {
+    root.classList.toggle("debug-enabled", debugState.enabled);
+  }
+}
+
+async function ensurePdfJsLoaded() {
+  if (window.pdfjsLib) return;
+
+  await new Promise((resolve, reject) => {
+    const existing = document.querySelector("script[data-pdfjs='cdn']");
+    if (existing) {
+      existing.addEventListener("load", () => resolve(), { once: true });
+      existing.addEventListener("error", () => reject(new Error("Failed loading pdf.js script")), { once: true });
+      return;
+    }
+
+    const script = document.createElement("script");
+    script.src = PDFJS_CDN;
+    script.async = true;
+    script.dataset.pdfjs = "cdn";
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error("Failed loading pdf.js script"));
+    document.head.appendChild(script);
+  });
+
+  if (!window.pdfjsLib) {
+    throw new Error("pdf.js loaded but window.pdfjsLib is still missing");
+  }
+}
+
+async function loadScriptOnce(tag, src) {
+  const selector = `script[data-hljs='${tag}']`;
+  await new Promise((resolve, reject) => {
+    const existing = document.querySelector(selector);
+    if (existing) {
+      existing.addEventListener("load", () => resolve(), { once: true });
+      existing.addEventListener("error", () => reject(new Error(`Failed loading script: ${src}`)), { once: true });
+      if (existing.dataset.loaded === "1") resolve();
+      return;
+    }
+
+    const script = document.createElement("script");
+    script.src = src;
+    script.async = true;
+    script.dataset.hljs = tag;
+    script.onload = () => {
+      script.dataset.loaded = "1";
+      resolve();
+    };
+    script.onerror = () => reject(new Error(`Failed loading script: ${src}`));
+    document.head.appendChild(script);
+  });
+}
+
+function loadStyleOnce(selector, href) {
+  if (document.querySelector(selector)) return;
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = href;
+  link.dataset.hljs = "theme";
+  document.head.appendChild(link);
+}
+
+async function ensureHighlightJsLoaded() {
+  if (window.hljs && window.hljs.getLanguage && window.hljs.getLanguage("rust")) return;
+  await loadScriptOnce("core", HLJS_CDN);
+  await loadScriptOnce("rust", HLJS_RUST_CDN);
+  loadStyleOnce("link[data-hljs='theme']", HLJS_THEME_CDN);
+
+  if (!window.hljs || !window.hljs.getLanguage || !window.hljs.getLanguage("rust")) {
+    throw new Error("highlight.js core did not initialize");
+  }
+}
+
+export async function renderHighlightedCode(codeId, codeText, language) {
+  await ensureHighlightJsLoaded();
+  const codeEl = document.getElementById(codeId);
+  if (!codeEl) throw new Error(`Missing code element #${codeId}`);
+
+  codeEl.textContent = codeText || "";
+  delete codeEl.dataset.highlighted;
+
+  const lang = language || "plaintext";
+  for (const cls of Array.from(codeEl.classList)) {
+    if (cls.startsWith("language-")) {
+      codeEl.classList.remove(cls);
+    }
+  }
+  codeEl.classList.add(`language-${lang}`);
+  window.hljs.highlightElement(codeEl);
+}
+
+function safeDocIdFromUrl(url) {
+  const withoutQuery = (url || "doc").split(/[?#]/)[0] || "doc";
+  const raw = withoutQuery.split("/").pop() || "doc";
+  const noExt = raw.replace(/\.[^.]+$/, "");
+  return noExt.replace(/[^a-zA-Z0-9_-]/g, "_") || "doc";
+}
+
+function toRawTokens(items, viewport, pageNum) {
+  return items.map((item, sourceIndex) => {
+    const tx = window.pdfjsLib.Util.transform(viewport.transform, item.transform);
+    const x = tx[4];
+    const height = item.height * viewport.scale;
+    const y = tx[5] - height;
+    const width = item.width * viewport.scale;
+
+    return {
+      id: `p${pageNum}-s${sourceIndex}`,
+      text: item.str || "",
+      x,
+      y,
+      width,
+      height,
+      source_index: sourceIndex,
+      mcid: extractItemMcid(item),
+    };
+  });
+}
+
+function extractItemMcid(item) {
+  if (typeof item.mcid === "number") return item.mcid;
+  if (typeof item.markedContentId === "number") return item.markedContentId;
+  if (item.markedContent && typeof item.markedContent.id === "number") return item.markedContent.id;
+  return null;
+}
+
+function median(values) {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+}
+
+function detectColumns(rawTokens) {
+  const useful = rawTokens
+    .filter((t) => t.text.trim().length > 0)
+    .sort((a, b) => a.x - b.x);
+
+  if (useful.length < 8) {
+    return [{ id: 0, minX: -Infinity, maxX: Infinity, centerX: 0 }];
+  }
+
+  const widths = useful.map((t) => Math.max(1, t.width));
+  const gaps = [];
+  for (let i = 1; i < useful.length; i += 1) {
+    gaps.push(useful[i].x - useful[i - 1].x);
+  }
+
+  const splitThreshold = Math.max(median(widths) * 2.5, median(gaps) * 2.2, 45);
+  const splits = [];
+
+  for (let i = 1; i < useful.length; i += 1) {
+    const gap = useful[i].x - useful[i - 1].x;
+    if (gap > splitThreshold) {
+      splits.push((useful[i].x + useful[i - 1].x) / 2);
+    }
+  }
+
+  if (splits.length === 0) {
+    return [{ id: 0, minX: -Infinity, maxX: Infinity, centerX: median(useful.map((t) => t.x)) }];
+  }
+
+  const bounds = [-Infinity, ...splits, Infinity];
+  const columns = [];
+  for (let i = 1; i < bounds.length; i += 1) {
+    const minX = bounds[i - 1];
+    const maxX = bounds[i];
+    const members = useful.filter((t) => t.x > minX && t.x <= maxX);
+    columns.push({
+      id: i - 1,
+      minX,
+      maxX,
+      centerX: members.length ? median(members.map((m) => m.x)) : (minX + maxX) / 2,
+    });
+  }
+
+  return columns;
+}
+
+function assignLineIds(tokensInColumn) {
+  const sorted = [...tokensInColumn].sort((a, b) => a.y - b.y || a.source_index - b.source_index);
+  if (sorted.length === 0) return new Map();
+
+  const heights = sorted.map((t) => Math.max(1, t.height));
+  const lineThreshold = Math.max(2.0, median(heights) * 0.7);
+
+  const lineBySource = new Map();
+  let lineId = 0;
+  let anchorY = sorted[0].y;
+
+  for (const token of sorted) {
+    if (Math.abs(token.y - anchorY) > lineThreshold) {
+      lineId += 1;
+      anchorY = token.y;
+    }
+    lineBySource.set(token.source_index, lineId);
+  }
+
+  return lineBySource;
+}
+
+function buildLayoutOrderedTokens(rawTokens) {
+  const columns = detectColumns(rawTokens);
+  const tokenWithCol = rawTokens.map((token) => {
+    const col = columns.find((c) => token.x > c.minX && token.x <= c.maxX) || columns[0];
+    return { ...token, _colId: col.id, _colCenterX: col.centerX };
+  });
+
+  const lineBySource = new Map();
+  const columnBySource = new Map();
+
+  for (const col of columns) {
+    const inCol = tokenWithCol.filter((t) => t._colId === col.id);
+    const lineMap = assignLineIds(inCol);
+    for (const token of inCol) {
+      columnBySource.set(token.source_index, token._colId);
+    }
+    for (const [sourceIndex, lineId] of lineMap.entries()) {
+      lineBySource.set(sourceIndex, lineId);
+    }
+  }
+
+  const ordered = tokenWithCol
+    .map((token) => ({ ...token, _lineId: lineBySource.get(token.source_index) ?? 0 }))
+    .sort(
+      (a, b) =>
+        a._colCenterX - b._colCenterX ||
+        a._lineId - b._lineId ||
+        a.source_index - b.source_index,
+    );
+
+  return {
+    tokens: ordered.map((t) => ({
+      id: t.id,
+      text: t.text,
+      x: t.x,
+      y: t.y,
+      width: t.width,
+      height: t.height,
+      source_index: t.source_index,
+      mcid: t.mcid,
+    })),
+    columns,
+    columnBySource,
+    lineBySource,
+  };
+}
+
+function extractNodeMcid(node) {
+  if (!node || typeof node !== "object") return null;
+  if (typeof node.mcid === "number") return node.mcid;
+  if (typeof node.id === "number") return node.id;
+  return null;
+}
+
+function collectTreeMcids(node, out) {
+  if (!node) return;
+  if (Array.isArray(node)) {
+    for (const child of node) collectTreeMcids(child, out);
+    return;
+  }
+
+  const mcid = extractNodeMcid(node);
+  if (mcid !== null) out.push(mcid);
+
+  if (node.children) collectTreeMcids(node.children, out);
+  if (node.k) collectTreeMcids(node.k, out);
+}
+
+async function deriveStructOrder(page, rawTokens) {
+  if (typeof page.getStructTree !== "function") return null;
+
+  let structTree = null;
+  try {
+    structTree = await page.getStructTree();
+  } catch {
+    return null;
+  }
+  if (!structTree) return null;
+
+  const mcidToSources = new Map();
+  for (const token of rawTokens) {
+    if (token.mcid === null) continue;
+    const arr = mcidToSources.get(token.mcid) || [];
+    arr.push(token.source_index);
+    mcidToSources.set(token.mcid, arr);
+  }
+  if (mcidToSources.size === 0) return null;
+
+  const treeMcids = [];
+  collectTreeMcids(structTree, treeMcids);
+  if (treeMcids.length === 0) return null;
+
+  const sourceIndexToToken = new Map(rawTokens.map((t) => [t.source_index, t]));
+  const used = new Set();
+  const ordered = [];
+
+  for (const mcid of treeMcids) {
+    const sourceIndexes = mcidToSources.get(mcid);
+    if (!sourceIndexes) continue;
+    for (const sourceIndex of sourceIndexes) {
+      if (used.has(sourceIndex)) continue;
+      const token = sourceIndexToToken.get(sourceIndex);
+      if (!token) continue;
+      used.add(sourceIndex);
+      ordered.push(token);
+    }
+  }
+
+  if (ordered.length < Math.max(4, Math.floor(rawTokens.length * 0.3))) {
+    return null;
+  }
+
+  const remaining = rawTokens
+    .filter((t) => !used.has(t.source_index))
+    .sort((a, b) => a.source_index - b.source_index);
+
+  return [...ordered, ...remaining];
+}
+
+function tokenPayload(canonicalTokens) {
+  return canonicalTokens.map((token, tokenIndex) => ({
+    id: token.id,
+    text: token.text,
+    source_index: token.source_index,
+    token_index: tokenIndex,
+    char_start: 0,
+    char_end: 0,
+  }));
+}
+
+function needsSpace(prev, current) {
+  const startsNoSpace = [".", ",", ";", ":", "!", "?", ")", "]", "}", "'"];
+  const endsNoSpace = ["(", "[", "{", "\"", "'"];
+  return !startsNoSpace.some((p) => current.startsWith(p)) && !endsNoSpace.some((p) => prev.endsWith(p));
+}
+
+function buildPageTextAndRanges(canonicalTokens) {
+  let text = "";
+  const ranges = [];
+  let prev = "";
+  let lineLen = 0;
+
+  canonicalTokens.forEach((token, tokenIndex) => {
+    const current = (token.text || "").trim();
+    if (!current) {
+      ranges[tokenIndex] = { start: text.length, end: text.length };
+      return;
+    }
+
+    const needSpace = text.length > 0 && needsSpace(prev, current);
+    const projected = lineLen + (needSpace ? 1 : 0) + current.length;
+    if (lineLen > 0 && projected > ARTIFACT_WRAP_COLUMN) {
+      text += "\n";
+      lineLen = 0;
+    }
+
+    if (lineLen > 0 && needSpace) {
+      text += " ";
+      lineLen += 1;
+    }
+    const start = text.length;
+    text += current;
+    const end = text.length;
+    ranges[tokenIndex] = { start, end };
+    lineLen += current.length;
+    prev = current;
+  });
+
+  return { text, ranges };
+}
+
+export function getResultsPayload() {
+  return {
+    text: artifactState.text,
+    index: artifactState.index,
+  };
+}
+
+function offsetToLineCol(text, offset) {
+  const safeOffset = Math.max(0, Math.min(offset, text.length));
+  let line = 1;
+  let col = 1;
+  for (let i = 0; i < safeOffset; i += 1) {
+    const ch = text[i];
+    if (ch === "\n") {
+      line += 1;
+      col = 1;
+    } else {
+      col += 1;
+    }
+  }
+  return { line, col };
+}
+
+function lineColToOffset(text, line, col) {
+  const targetLine = Math.max(1, Number(line) || 1);
+  const targetCol = Math.max(1, Number(col) || 1);
+
+  let currentLine = 1;
+  let currentCol = 1;
+  for (let i = 0; i < text.length; i += 1) {
+    if (currentLine === targetLine && currentCol === targetCol) {
+      return i;
+    }
+    const ch = text[i];
+    if (ch === "\n") {
+      currentLine += 1;
+      currentCol = 1;
+    } else {
+      currentCol += 1;
+    }
+  }
+  return text.length;
+}
+
+export function getSelectionLineColumns(page, tokenStart, tokenEnd) {
+  const pageNum = Number(page);
+  const start = Number(tokenStart);
+  const end = Number(tokenEnd);
+
+  if (!Number.isFinite(pageNum) || !Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+    throw new Error("Invalid selection inputs for line/column mapping");
+  }
+
+  const matches = artifactState.index.filter(
+    (entry) => entry.page === pageNum && entry.token_index >= start && entry.token_index < end,
+  );
+  if (matches.length === 0) {
+    throw new Error("No artifact index entries for selected token range");
+  }
+
+  let charStart = Number.POSITIVE_INFINITY;
+  let charEnd = 0;
+  for (const entry of matches) {
+    if (typeof entry.char_start === "number") charStart = Math.min(charStart, entry.char_start);
+    if (typeof entry.char_end === "number") charEnd = Math.max(charEnd, entry.char_end);
+  }
+  if (!Number.isFinite(charStart)) {
+    throw new Error("Selection has no usable character range");
+  }
+
+  const startLc = offsetToLineCol(artifactState.text, charStart);
+  const endOffset = Math.max(charStart, charEnd - 1);
+  const endLc = offsetToLineCol(artifactState.text, endOffset);
+  return {
+    line_start: startLc.line,
+    col_start: startLc.col,
+    line_end: endLc.line,
+    col_end: endLc.col,
+    char_start: charStart,
+    char_end: charEnd,
+  };
+}
+
+function resolveByOffsets(startOffset, endOffset) {
+  const start = Math.max(0, Math.min(startOffset, artifactState.text.length));
+  const end = Math.max(start, Math.min(endOffset, artifactState.text.length));
+  const byPage = new Map();
+
+  for (const entry of artifactState.index) {
+    if (entry.char_end <= start || entry.char_start >= end) continue;
+    const arr = byPage.get(entry.page) || [];
+    arr.push(entry.token_index);
+    byPage.set(entry.page, arr);
+  }
+
+  return Array.from(byPage.entries())
+    .map(([page, tokenIndexes]) => ({
+      page,
+      token_indexes: [...new Set(tokenIndexes)].sort((a, b) => a - b),
+    }))
+    .filter((x) => x.token_indexes.length > 0);
+}
+
+function resolveCharRangesByOffsets(startOffset, endOffset) {
+  const start = Math.max(0, Math.min(startOffset, artifactState.text.length));
+  const end = Math.max(start + 1, Math.min(endOffset, artifactState.text.length));
+  const byPage = new Map();
+
+  for (const entry of artifactState.index) {
+    if (entry.char_end <= start || entry.char_start >= end) continue;
+    const current = byPage.get(entry.page) || { start: Number.POSITIVE_INFINITY, end: 0 };
+    current.start = Math.min(current.start, entry.char_start, start);
+    current.end = Math.max(current.end, entry.char_end, end);
+    byPage.set(entry.page, current);
+  }
+
+  return Array.from(byPage.entries())
+    .map(([page, range]) => ({ page, start: range.start, end: range.end }))
+    .filter((x) => Number.isFinite(x.start) && x.end > x.start);
+}
+
+function ensureCharLayer(page) {
+  const root = document.querySelector(`#pdf-root .pdf-page:nth-child(${page})`);
+  if (!root) return null;
+  let layer = root.querySelector(".charLayer");
+  if (!layer) {
+    layer = document.createElement("div");
+    layer.className = "charLayer";
+    root.appendChild(layer);
+  }
+  return layer;
+}
+
+function renderCharHighlights(page, ranges, className) {
+  const layer = ensureCharLayer(page);
+  if (!layer) return;
+  layer.innerHTML = "";
+
+  const boxes = charBoxesByPage.get(page) || [];
+  const wanted = ranges || [];
+  if (wanted.length === 0) return;
+
+  for (const box of boxes) {
+    const hit = wanted.some((range) => box.end > range.start && box.start < range.end);
+    if (!hit) continue;
+    const el = document.createElement("div");
+    el.className = className;
+    el.style.left = `${box.x}px`;
+    el.style.top = `${box.y}px`;
+    el.style.width = `${Math.max(1, box.width)}px`;
+    el.style.height = `${Math.max(1, box.height)}px`;
+    layer.appendChild(el);
+  }
+}
+
+export function resolveAgentSelectionToHighlights(lineStart, colStart, lineEnd, colEnd, selectedText) {
+  let startOffset = lineColToOffset(artifactState.text, lineStart, colStart);
+  let endOffset = lineColToOffset(artifactState.text, lineEnd, colEnd);
+  if (endOffset < startOffset) {
+    const tmp = startOffset;
+    startOffset = endOffset;
+    endOffset = tmp;
+  }
+  if (endOffset === startOffset) {
+    endOffset = Math.min(artifactState.text.length, startOffset + 1);
+  }
+  const charRanges = resolveCharRangesByOffsets(startOffset, endOffset);
+  agentCharHighlightState.clear();
+  for (const range of charRanges) {
+    agentCharHighlightState.set(range.page, [{ start: range.start, end: range.end }]);
+  }
+  let spans = resolveByOffsets(startOffset, endOffset);
+
+  if (selectedText && selectedText.trim()) {
+    const window = 2200;
+    const localStart = Math.max(0, startOffset - window);
+    const localEnd = Math.min(artifactState.text.length, endOffset + window);
+    const haystack = artifactState.text.slice(localStart, localEnd);
+    const needle = selectedText.trim();
+
+    let bestPos = -1;
+    let bestDistance = Number.POSITIVE_INFINITY;
+    let searchFrom = 0;
+    while (searchFrom <= haystack.length) {
+      const pos = haystack.indexOf(needle, searchFrom);
+      if (pos < 0) break;
+      const distance = Math.abs((localStart + pos) - startOffset);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        bestPos = pos;
+      }
+      searchFrom = pos + 1;
+    }
+
+    if (bestPos >= 0) {
+      spans = resolveByOffsets(localStart + bestPos, localStart + bestPos + needle.length);
+    }
+  }
+
+  return spans;
+}
+
+export function createPdfObjectUrl(bytes) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const blob = new Blob([arr], { type: "application/pdf" });
+  if (window.__pdfObjectUrl) {
+    URL.revokeObjectURL(window.__pdfObjectUrl);
+  }
+  const url = URL.createObjectURL(blob);
+  window.__pdfObjectUrl = url;
+  return url;
+}
+
+function inferReadOrder(rawTokens, structOrdered, layoutOrdered) {
+  if (structOrdered) {
+    return { strategy: "struct-tree", canonicalTokens: structOrdered };
+  }
+  if (layoutOrdered.columns.length > 1) {
+    return { strategy: "layout-columns", canonicalTokens: layoutOrdered.tokens };
+  }
+  return {
+    strategy: "source-order",
+    canonicalTokens: [...rawTokens].sort((a, b) => a.source_index - b.source_index),
+  };
+}
+
+function addDebugColumnMarkers(pageWrap, columns, height) {
+  if (!debugState.enabled || !columns || columns.length <= 1) return;
+
+  for (const col of columns) {
+    if (!Number.isFinite(col.minX) || !Number.isFinite(col.maxX)) continue;
+    const marker = document.createElement("div");
+    marker.className = "debug-column-marker";
+    marker.style.left = `${col.minX}px`;
+    marker.style.width = `${Math.max(1, col.maxX - col.minX)}px`;
+    marker.style.height = `${height}px`;
+    marker.textContent = `col ${col.id}`;
+    pageWrap.appendChild(marker);
+  }
+}
+
+function reapplyHighlights() {
+  for (const [page, tokenIndexes] of highlightState.entries()) {
+    setHighlightedTokenIndexes(page, tokenIndexes);
+  }
+  for (const [page, tokenIndexes] of agentHighlightState.entries()) {
+    setAgentHighlightedTokenIndexes(page, tokenIndexes);
+  }
+}
+
+async function renderPdfInternal(url, rootId, onClick, preserveHighlights) {
+  const renderToken = ++activeRenderToken;
+  const root = document.getElementById(rootId);
+  if (!root) throw new Error(`Missing root element #${rootId}`);
+
+  root.innerHTML = "";
+  root.classList.toggle("debug-enabled", debugState.enabled);
+  if (!preserveHighlights) {
+    highlightState.clear();
+    agentHighlightState.clear();
+  }
+
+  await ensurePdfJsLoaded();
+  window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_CDN;
+
+  const pdf = await window.pdfjsLib.getDocument(url).promise;
+  if (renderToken !== activeRenderToken) return;
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  const rasterScale = dpr;
+  artifactState.docId = safeDocIdFromUrl(url);
+  artifactState.text = "";
+  artifactState.index = [];
+
+  for (let pageNum = 1; pageNum <= pdf.numPages; pageNum += 1) {
+    if (renderToken !== activeRenderToken) return;
+    const page = await pdf.getPage(pageNum);
+    if (renderToken !== activeRenderToken) return;
+    const viewport = page.getViewport({ scale: 1.4 });
+
+    const pageWrap = document.createElement("div");
+    pageWrap.className = "pdf-page";
+    pageWrap.style.width = `${viewport.width}px`;
+    pageWrap.style.height = `${viewport.height}px`;
+
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.floor(viewport.width * rasterScale);
+    canvas.height = Math.floor(viewport.height * rasterScale);
+    canvas.style.width = `${viewport.width}px`;
+    canvas.style.height = `${viewport.height}px`;
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Failed to get 2d canvas context");
+    const renderContext = rasterScale === 1
+      ? { canvasContext: ctx, viewport }
+      : { canvasContext: ctx, viewport, transform: [rasterScale, 0, 0, rasterScale, 0, 0] };
+    await page.render(renderContext).promise;
+    if (renderToken !== activeRenderToken) return;
+
+    const content = await page.getTextContent();
+    if (renderToken !== activeRenderToken) return;
+    const rawTokens = toRawTokens(content.items, viewport, pageNum);
+
+    const structOrdered = await deriveStructOrder(page, rawTokens);
+    if (renderToken !== activeRenderToken) return;
+    const layoutOrdered = buildLayoutOrderedTokens(rawTokens);
+    const order = inferReadOrder(rawTokens, structOrdered, layoutOrdered);
+    const canonicalTokens = order.canonicalTokens;
+
+    const sourceToTokenIndex = new Map();
+    canonicalTokens.forEach((token, tokenIndex) => {
+      sourceToTokenIndex.set(token.source_index, tokenIndex);
+    });
+
+    const tokensForPayload = tokenPayload(canonicalTokens);
+    const pageText = buildPageTextAndRanges(canonicalTokens);
+    const pagePrefix = artifactState.text.length === 0 ? `=== Page ${pageNum} ===\n\n` : `\n\n=== Page ${pageNum} ===\n\n`;
+    const pageBase = artifactState.text.length + pagePrefix.length;
+    artifactState.text += pagePrefix + pageText.text;
+    const charBoxes = [];
+    for (let i = 0; i < canonicalTokens.length; i += 1) {
+      const range = pageText.ranges[i] || { start: 0, end: 0 };
+      const tokenText = (canonicalTokens[i].text || "").trim();
+      if (tokenText.length > 0) {
+        const perChar = canonicalTokens[i].width / tokenText.length;
+        for (let c = 0; c < tokenText.length; c += 1) {
+          const charStart = pageBase + range.start + c;
+          const charEnd = charStart + 1;
+          charBoxes.push({
+            start: charStart,
+            end: charEnd,
+            x: canonicalTokens[i].x + perChar * c,
+            y: canonicalTokens[i].y,
+            width: perChar,
+            height: canonicalTokens[i].height,
+          });
+        }
+      }
+      tokensForPayload[i].char_start = range.start;
+      tokensForPayload[i].char_end = range.end;
+      artifactState.index.push({
+        page: pageNum,
+        token_index: i,
+        token_id: canonicalTokens[i].id,
+        char_start: pageBase + range.start,
+        char_end: pageBase + range.end,
+      });
+    }
+    charBoxesByPage.set(pageNum, charBoxes);
+
+    const textLayer = document.createElement("div");
+    textLayer.className = "textLayer";
+
+    for (const token of rawTokens) {
+      const tokenIndex = sourceToTokenIndex.get(token.source_index);
+      const colId = layoutOrdered.columnBySource.get(token.source_index) ?? 0;
+      const lineId = layoutOrdered.lineBySource.get(token.source_index) ?? 0;
+
+      const span = document.createElement("span");
+      span.className = "text-span";
+      span.dataset.id = token.id;
+      span.dataset.page = String(pageNum);
+      span.dataset.tokenIndex = String(tokenIndex);
+      span.dataset.col = String(colId);
+      span.dataset.line = String(lineId);
+      span.dataset.source = String(token.source_index);
+      span.dataset.debug = `t${tokenIndex} c${colId} l${lineId}`;
+      span.textContent = token.text;
+      span.style.left = `${token.x}px`;
+      span.style.top = `${token.y}px`;
+      span.style.width = `${token.width}px`;
+      span.style.height = `${token.height}px`;
+      span.title = `token=${tokenIndex} source=${token.source_index} col=${colId} line=${lineId}`;
+
+      span.addEventListener("click", () => {
+        const clickedTokenIndex = Number(span.dataset.tokenIndex);
+        if (!Number.isFinite(clickedTokenIndex)) return;
+
+        onClick({
+          page: pageNum,
+          clicked_token_index: clickedTokenIndex,
+          tokens: tokensForPayload,
+        });
+      });
+
+      textLayer.appendChild(span);
+    }
+
+    const strategyBadge = document.createElement("div");
+    strategyBadge.className = "debug-strategy";
+    strategyBadge.textContent = `order: ${order.strategy} | cols: ${layoutOrdered.columns.length}`;
+
+    pageWrap.appendChild(canvas);
+    pageWrap.appendChild(textLayer);
+    pageWrap.appendChild(strategyBadge);
+    addDebugColumnMarkers(pageWrap, layoutOrdered.columns, viewport.height);
+    root.appendChild(pageWrap);
+  }
+  if (renderToken !== activeRenderToken) return;
+  reapplyHighlights();
+}
+
+export async function renderPdf(url, rootId, onClick) {
+  await renderPdfInternal(url, rootId, onClick, false);
+}
+
+export function setHighlightedTokenIndexes(page, tokenIndexes) {
+  const indexes = Array.isArray(tokenIndexes) ? tokenIndexes : [];
+  highlightState.set(page, indexes);
+  const wanted = new Set(indexes);
+  const root = document.querySelector(`#pdf-root .pdf-page:nth-child(${page}) .textLayer`);
+  if (!root) return;
+
+  root.querySelectorAll(".text-span").forEach((el) => {
+    const tokenIndex = Number(el.dataset.tokenIndex);
+    if (wanted.has(tokenIndex)) {
+      el.classList.add("highlighted");
+    } else {
+      el.classList.remove("highlighted");
+    }
+  });
+}
+
+export function setAgentHighlightedTokenIndexes(page, tokenIndexes) {
+  const indexes = Array.isArray(tokenIndexes) ? tokenIndexes : [];
+  agentHighlightState.set(page, indexes);
+  const wanted = new Set(indexes);
+  const root = document.querySelector(`#pdf-root .pdf-page:nth-child(${page}) .textLayer`);
+  if (!root) return;
+
+  const charRanges = agentCharHighlightState.get(page);
+  if (charRanges && charRanges.length > 0) {
+    root.querySelectorAll(".text-span").forEach((el) => {
+      el.classList.remove("agent-highlighted");
+    });
+    renderCharHighlights(page, charRanges, "char-highlight agent-char-highlight");
+    return;
+  }
+
+  renderCharHighlights(page, [], "char-highlight agent-char-highlight");
+
+  root.querySelectorAll(".text-span").forEach((el) => {
+    const tokenIndex = Number(el.dataset.tokenIndex);
+    if (wanted.has(tokenIndex)) {
+      el.classList.add("agent-highlighted");
+    } else {
+      el.classList.remove("agent-highlighted");
+    }
+  });
+}
+
+export async function mockAgentCall(taskType, instruction, selectedText, lineStart, colStart, lineEnd, colEnd) {
+  const delay = 700 + Math.floor(Math.random() * 1300);
+  await new Promise((resolve) => window.setTimeout(resolve, delay));
+
+  const normalized = (selectedText || "")
+    .replace(/-\s+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  if (taskType === "link_discovery") {
+    return {
+      task_type: taskType,
+      delay_ms: delay,
+      note: instruction ? "Mocked link candidates from current selection." : "Instruction missing.",
+      output: {
+        links: [
+          { kind: "paper", target: `lines ${lineStart}-${lineEnd}`, confidence: 0.91 },
+          { kind: "documentation", target: "README.md", confidence: 0.77 },
+          { kind: "code", target: "fs/dfs/internal.h", confidence: 0.71 },
+        ],
+      },
+    };
+  }
+
+  return {
+    task_type: "sentence_extraction",
+    delay_ms: delay,
+    note: instruction ? "Used current selection instruction." : "Instruction missing.",
+    output: {
+      display_sentence: normalized,
+      line_start: lineStart,
+      col_start: colStart,
+      line_end: lineEnd,
+      col_end: colEnd,
+    },
+  };
+}

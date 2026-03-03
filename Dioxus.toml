@@ -1,0 +1,7 @@
+[application]
+name = "links-explorer"
+default_platform = "web"
+asset_dir = "public"
+
+[web.app]
+title = "Links Explorer"

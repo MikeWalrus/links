@@ -1,0 +1,18 @@
+[paper]
+path = "../dfs/dfs.pdf"
+
+[documentation]
+paths = ["../dfs/linux/Documentation/filesystems/vfs.rst"]
+
+[code]
+dir = "../dfs/linux/fs/dfs"
+
+[results]
+base_dir = "results"
+text_filename = "paper.txt"
+index_filename = "paper.index.json"
+
+[agent]
+provider = "openai"
+model = "gpt-5-nano-2025-08-07"
+# openai_api_base = "https://api.openai.com/v1/responses"
