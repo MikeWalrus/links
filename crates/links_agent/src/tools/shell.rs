@@ -1,8 +1,12 @@
+use schemars::JsonSchema;
 use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
+
+use crate::schema::{schemars_parameters, tool_definition_value, ToolDefinition};
 
 #[cfg(target_os = "linux")]
 use landlock::{
@@ -45,7 +49,8 @@ pub enum LandlockMode {
     Enabled,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ShellToolArgs {
     pub program: String,
     #[serde(default)]
@@ -135,21 +140,12 @@ impl ShellTool {
 }
 
 pub fn shell_tool_definition() -> Value {
-    serde_json::json!({
-        "type": "function",
-        "name": "shell",
-        "description": "Run a shell command on the host system and return stdout/stderr. Keep output short to save tokens (use pipes like head/tail/grep and read only what you need).",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "program": { "type": "string", "description": "Executable to run" },
-                "args": { "type": "array", "items": { "type": "string" } },
-                "cwd": { "type": ["string", "null"], "description": "Working directory" },
-                "env": { "type": "object", "additionalProperties": { "type": "string" } }
-            },
-            "required": ["program"],
-            "additionalProperties": false
-        }
+    tool_definition_value(ToolDefinition {
+        tool_type: "function",
+        name: "shell".to_string(),
+        description: "Run a shell command on the host system and return stdout/stderr. Keep output short to save tokens (use pipes like head/tail/grep and read only what you need).".to_string(),
+        strict: None,
+        parameters: schemars_parameters::<ShellToolArgs>(),
     })
 }
 
@@ -178,29 +174,60 @@ pub fn build_shell_call_output(
     out: &ShellOutput,
     max_output_length: Option<u64>,
 ) -> Value {
-    serde_json::json!({
-        "type": "shell_call_output",
-        "call_id": call_id,
-        "max_output_length": max_output_length,
-        "output": [
-            {
-                "stdout": out.stdout,
-                "stderr": out.stderr,
-                "outcome": {
-                    "type": "exit",
-                    "exit_code": out.status
-                }
-            }
-        ]
-    })
+    let payload = ShellCallOutput {
+        item_type: "shell_call_output",
+        call_id: call_id.to_string(),
+        max_output_length,
+        output: vec![ShellCallOutputItem {
+            stdout: out.stdout.clone(),
+            stderr: out.stderr.clone(),
+            outcome: ShellCallOutcome {
+                outcome_type: "exit",
+                exit_code: out.status,
+            },
+        }],
+    };
+    serde_json::to_value(payload).unwrap_or(Value::Null)
 }
 
 pub fn build_shell_tool_output(out: &ShellOutput) -> Value {
-    serde_json::json!({
-        "status": out.status,
-        "stdout": out.stdout,
-        "stderr": out.stderr,
-    })
+    let payload = ShellToolOutput {
+        status: out.status,
+        stdout: out.stdout.clone(),
+        stderr: out.stderr.clone(),
+    };
+    serde_json::to_value(payload).unwrap_or(Value::Null)
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ShellCallOutput {
+    #[serde(rename = "type")]
+    item_type: &'static str,
+    call_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_length: Option<u64>,
+    output: Vec<ShellCallOutputItem>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ShellCallOutputItem {
+    stdout: String,
+    stderr: String,
+    outcome: ShellCallOutcome,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ShellCallOutcome {
+    #[serde(rename = "type")]
+    outcome_type: &'static str,
+    exit_code: i32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ShellToolOutput {
+    status: i32,
+    stdout: String,
+    stderr: String,
 }
 
 const MAX_TOOL_OUTPUT_CHARS: usize = 4000;

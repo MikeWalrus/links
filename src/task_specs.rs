@@ -1,12 +1,14 @@
 #[cfg(feature = "server")]
-use serde_json::Value;
+use links_agent::schema::{schemars_parameters, ToolDefinition};
+#[cfg(feature = "server")]
+use schemars::JsonSchema;
 
 #[cfg(feature = "server")]
 #[derive(Clone, Debug)]
 pub struct TaskSpec {
     pub system_prompt: String,
     pub result_tool_name: Option<&'static str>,
-    pub tools: Vec<Value>,
+    pub tools: Vec<ToolDefinition>,
 }
 
 #[cfg(feature = "server")]
@@ -68,53 +70,50 @@ fn default_prompt() -> String {
 }
 
 #[cfg(feature = "server")]
-fn sentence_extraction_tool_definition() -> Value {
-    serde_json::json!({
-        "type": "function",
-        "name": "extract_sentence_result",
-        "description": "Return the extracted sentence selection with line/column bounds.",
-        "strict": true,
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "display_sentence": { "type": "string", "description": "Sentence text for display" },
-                "line_start": { "type": "integer" },
-                "col_start": { "type": "integer" },
-                "line_end": { "type": "integer" },
-                "col_end": { "type": "integer" }
-            },
-            "required": ["display_sentence", "line_start", "col_start", "line_end", "col_end"],
-            "additionalProperties": false
-        }
-    })
+fn sentence_extraction_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        tool_type: "function",
+        name: "extract_sentence_result".to_string(),
+        description: "Return the extracted sentence selection with line/column bounds.".to_string(),
+        strict: Some(true),
+        parameters: schemars_parameters::<SentenceExtractionResult>(),
+    }
 }
 
 #[cfg(feature = "server")]
-fn link_discovery_tool_definition() -> Value {
-    serde_json::json!({
-        "type": "function",
-        "name": "link_discovery",
-        "description": "Return a list of links with reasons.",
-        "strict": true,
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "links": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "url": { "type": "string" },
-                            "reason": { "type": "string" },
-                            "confidence": { "type": "number" }
-                        },
-                        "required": ["url", "reason"],
-                        "additionalProperties": false
-                    }
-                }
-            },
-            "required": ["links"],
-            "additionalProperties": false
-        }
-    })
+fn link_discovery_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        tool_type: "function",
+        name: "link_discovery".to_string(),
+        description: "Return a list of links with reasons.".to_string(),
+        strict: Some(true),
+        parameters: schemars_parameters::<LinkDiscoveryResult>(),
+    }
+}
+
+#[cfg(feature = "server")]
+#[derive(Clone, Debug, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+struct SentenceExtractionResult {
+    display_sentence: String,
+    line_start: i64,
+    col_start: i64,
+    line_end: i64,
+    col_end: i64,
+}
+
+#[cfg(feature = "server")]
+#[derive(Clone, Debug, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+struct LinkDiscoveryResult {
+    links: Vec<LinkItem>,
+}
+
+#[cfg(feature = "server")]
+#[derive(Clone, Debug, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+struct LinkItem {
+    url: String,
+    reason: String,
+    confidence: Option<f64>,
 }

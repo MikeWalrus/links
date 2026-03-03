@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod provider;
+pub mod schema;
 pub mod task;
 pub mod tools;
 
@@ -10,6 +11,10 @@ pub use engine::{AgentContext, AgentEngine, AgentError, AgentEvent, AgentRequest
 pub use provider::{
     ModelProvider, ModelRequest, ModelResponse, ModelRouter, ModelRouterError, OpenAIProvider,
     OpenRouterProvider, ToolCall,
+};
+pub use schema::{
+    schemars_parameters, tool_definition_value, AdditionalProperties, JsonSchema, SchemaType,
+    ToolDefinition, ToolParameters,
 };
 pub use task::{TaskDefinition, TaskInput};
 pub use tools::shell::{

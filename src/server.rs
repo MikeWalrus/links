@@ -22,8 +22,9 @@ use serde_json::Value;
 
 #[cfg(feature = "server")]
 use links_agent::{
-    shell_tool_definition, AgentContext, AgentEngine, AgentRequest as CoreAgentRequest,
-    LandlockMode, OpenAIProvider, OpenRouterProvider, ShellCommand, ShellTool,
+    shell_tool_definition, tool_definition_value, AgentContext, AgentEngine,
+    AgentRequest as CoreAgentRequest, LandlockMode, OpenAIProvider, OpenRouterProvider,
+    ShellCommand, ShellTool,
 };
 #[cfg(feature = "server")]
 use links_agent::{ModelRouter, TaskDefinition, TaskInput};
@@ -62,7 +63,13 @@ impl TaskDefinition for UiTaskDefinition {
 
     fn tool_definitions(&self) -> Vec<Value> {
         let mut tools = vec![shell_tool_definition()];
-        tools.extend(self.task_spec.tools.clone());
+        tools.extend(
+            self.task_spec
+                .tools
+                .iter()
+                .cloned()
+                .map(tool_definition_value),
+        );
         tools
     }
 
