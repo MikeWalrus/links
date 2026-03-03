@@ -31,9 +31,39 @@ use links_agent::{ModelRouter, TaskDefinition, TaskInput};
 struct UiTaskDefinition {
     task_type: String,
     model: String,
-    system_prompt: String,
     instruction: String,
-    paper_text: Option<String>,
+    task_spec: TaskSpec,
+}
+
+#[cfg(feature = "server")]
+#[derive(Clone, Debug)]
+struct TaskSpec {
+    system_prompt: String,
+    result_tool_name: Option<&'static str>,
+    tools: Vec<Value>,
+}
+
+#[cfg(feature = "server")]
+impl TaskSpec {
+    fn for_type(task_type: &str) -> Self {
+        match task_type {
+            "sentence_extraction" => Self {
+                system_prompt: sentence_extraction_prompt(),
+                result_tool_name: Some("extract_sentence_result"),
+                tools: vec![sentence_extraction_tool_definition()],
+            },
+            "link_discovery" => Self {
+                system_prompt: link_discovery_prompt(),
+                result_tool_name: Some("link_discovery"),
+                tools: vec![link_discovery_tool_definition()],
+            },
+            _ => Self {
+                system_prompt: default_prompt(),
+                result_tool_name: None,
+                tools: Vec::new(),
+            },
+        }
+    }
 }
 
 #[cfg(feature = "server")]
@@ -47,7 +77,7 @@ impl TaskDefinition for UiTaskDefinition {
     }
 
     fn system_prompt(&self) -> String {
-        self.system_prompt.clone()
+        self.task_spec.system_prompt.clone()
     }
 
     fn instruction(&self, _input: &TaskInput) -> String {
@@ -61,11 +91,7 @@ impl TaskDefinition for UiTaskDefinition {
 
     fn tool_definitions(&self) -> Vec<Value> {
         let mut tools = vec![shell_tool_definition()];
-        match self.task_type.as_str() {
-            "sentence_extraction" => tools.push(sentence_extraction_tool_definition()),
-            "link_discovery" => tools.push(link_discovery_tool_definition()),
-            _ => {}
-        }
+        tools.extend(self.task_spec.tools.clone());
         tools
     }
 
@@ -74,19 +100,13 @@ impl TaskDefinition for UiTaskDefinition {
     }
 
     fn result_tool_name(&self) -> Option<&str> {
-        match self.task_type.as_str() {
-            "sentence_extraction" => Some("extract_sentence_result"),
-            "link_discovery" => Some("link_discovery"),
-            _ => None,
-        }
+        self.task_spec.result_tool_name
     }
 }
 
 #[cfg(feature = "server")]
-fn system_prompt_for_task(task_type: &str) -> String {
-    match task_type {
-        "sentence_extraction" => {
-"You will be given some tasks, each with a task type. Handle the task according to its type.\n\
+fn sentence_extraction_prompt() -> String {
+    "You will be given some tasks, each with a task type. Handle the task according to its type.\n\
 Task type: sentence_extraction
 You are given a user-selected sentence from a paper.\n\
 Use the sentence_extraction tool to submit the final result (do not ask the tool to fetch anything).\n\
@@ -100,19 +120,23 @@ Rules:\n\
 3. line/col values must point to that sentence in the plaintext file.\n\
 4. You might need to read the lines surrounding the user selection to find the correct sentence boundaries.
 "
-                .to_string()
-        }
-        "link_discovery" => {
-            "You are given a user-selected sentence and nearby context from a paper.\n\
+        .to_string()
+}
+
+#[cfg(feature = "server")]
+fn link_discovery_prompt() -> String {
+    "You are given a user-selected sentence and nearby context from a paper.\n\
 Use the link_discovery result tool to submit your final list of links.\n\
 Each link must include url and reason, and may include confidence.\n\
 Only include links you can justify from the provided context.\n\
 Do not add extra fields."
-                .to_string()
-        }
-        _ => "Use the appropriate result tool to submit the final answer. Do not add extra fields."
-            .to_string(),
-    }
+        .to_string()
+}
+
+#[cfg(feature = "server")]
+fn default_prompt() -> String {
+    "Use the appropriate result tool to submit the final answer. Do not add extra fields."
+        .to_string()
 }
 
 #[cfg(feature = "server")]
@@ -400,9 +424,8 @@ pub async fn start_agent_task(
         let task = UiTaskDefinition {
             task_type: req.task_type.clone(),
             model,
-            system_prompt: system_prompt_for_task(&req.task_type),
             instruction: req.instruction.clone(),
-            paper_text: std::fs::read_to_string("results/paper.txt").ok(),
+            task_spec: TaskSpec::for_type(&req.task_type),
         };
 
         let input = TaskInput {
