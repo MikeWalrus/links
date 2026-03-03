@@ -12,6 +12,15 @@ pub struct TokenInfo {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TokenIndexEntry {
+    pub page: u32,
+    pub token_index: usize,
+    pub token_id: String,
+    pub char_start: usize,
+    pub char_end: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClickPayload {
     pub page: u32,
     pub clicked_token_index: usize,
@@ -84,7 +93,7 @@ pub struct AgentChatItem {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ResultWriteRequest {
     pub text: String,
-    pub index: serde_json::Value,
+    pub index: Vec<TokenIndexEntry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
