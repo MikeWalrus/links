@@ -99,7 +99,10 @@ pub fn load_file_locations() -> (FileLocationsConfig, PathBuf) {
     }
 }
 
-pub fn resolve_path_from_config_location(config_path: &std::path::Path, configured: &str) -> Result<PathBuf, ServerFnError> {
+pub fn resolve_path_from_config_location(
+    config_path: &std::path::Path,
+    configured: &str,
+) -> Result<PathBuf, ServerFnError> {
     let trimmed = configured.trim();
     if trimmed.is_empty() {
         return Err(ServerFnError::new("configured path is empty"));
@@ -114,13 +117,18 @@ pub fn resolve_path_from_config_location(config_path: &std::path::Path, configur
     let absolute = if candidate.is_absolute() {
         candidate
     } else {
-        let base = config_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let base = config_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
         base.join(candidate)
     };
 
-    let canonical = absolute
-        .canonicalize()
-        .map_err(|e| ServerFnError::new(format!("failed to resolve path '{}': {e}", absolute.display())))?;
+    let canonical = absolute.canonicalize().map_err(|e| {
+        ServerFnError::new(format!(
+            "failed to resolve path '{}': {e}",
+            absolute.display()
+        ))
+    })?;
 
     Ok(canonical)
 }
@@ -171,24 +179,42 @@ pub fn resolve_or_create_base_dir(
     let absolute = if candidate.is_absolute() {
         candidate
     } else {
-        let base = config_path.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let base = config_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
         base.join(candidate)
     };
 
-    std::fs::create_dir_all(&absolute)
-        .map_err(|e| ServerFnError::new(format!("failed to create path '{}': {e}", absolute.display())))?;
+    std::fs::create_dir_all(&absolute).map_err(|e| {
+        ServerFnError::new(format!(
+            "failed to create path '{}': {e}",
+            absolute.display()
+        ))
+    })?;
 
-    absolute
-        .canonicalize()
-        .map_err(|e| ServerFnError::new(format!("failed to resolve path '{}': {e}", absolute.display())))
+    absolute.canonicalize().map_err(|e| {
+        ServerFnError::new(format!(
+            "failed to resolve path '{}': {e}",
+            absolute.display()
+        ))
+    })
 }
 
-pub fn collect_files_recursively(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) -> Result<(), ServerFnError> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| ServerFnError::new(format!("failed to read directory '{}': {e}", dir.display())))?;
+pub fn collect_files_recursively(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    out: &mut Vec<String>,
+) -> Result<(), ServerFnError> {
+    let entries = std::fs::read_dir(dir).map_err(|e| {
+        ServerFnError::new(format!("failed to read directory '{}': {e}", dir.display()))
+    })?;
     for entry in entries {
-        let entry = entry
-            .map_err(|e| ServerFnError::new(format!("failed to read directory entry in '{}': {e}", dir.display())))?;
+        let entry = entry.map_err(|e| {
+            ServerFnError::new(format!(
+                "failed to read directory entry in '{}': {e}",
+                dir.display()
+            ))
+        })?;
         let path = entry.path();
         let name = entry.file_name();
         if name.to_string_lossy().starts_with('.') {
@@ -197,21 +223,29 @@ pub fn collect_files_recursively(root: &std::path::Path, dir: &std::path::Path, 
         if path.is_dir() {
             collect_files_recursively(root, &path, out)?;
         } else if path.is_file() {
-            let rel = path
-                .strip_prefix(root)
-                .map_err(|e| ServerFnError::new(format!("failed to relativize '{}': {e}", path.display())))?;
+            let rel = path.strip_prefix(root).map_err(|e| {
+                ServerFnError::new(format!("failed to relativize '{}': {e}", path.display()))
+            })?;
             out.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
     Ok(())
 }
 
-pub fn collect_absolute_files_recursively(dir: &std::path::Path, out: &mut Vec<String>) -> Result<(), ServerFnError> {
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| ServerFnError::new(format!("failed to read directory '{}': {e}", dir.display())))?;
+pub fn collect_absolute_files_recursively(
+    dir: &std::path::Path,
+    out: &mut Vec<String>,
+) -> Result<(), ServerFnError> {
+    let entries = std::fs::read_dir(dir).map_err(|e| {
+        ServerFnError::new(format!("failed to read directory '{}': {e}", dir.display()))
+    })?;
     for entry in entries {
-        let entry = entry
-            .map_err(|e| ServerFnError::new(format!("failed to read directory entry in '{}': {e}", dir.display())))?;
+        let entry = entry.map_err(|e| {
+            ServerFnError::new(format!(
+                "failed to read directory entry in '{}': {e}",
+                dir.display()
+            ))
+        })?;
         let path = entry.path();
         let name = entry.file_name();
         if name.to_string_lossy().starts_with('.') {
@@ -237,7 +271,6 @@ pub fn default_result_text_filename() -> String {
 pub fn default_result_index_filename() -> String {
     "paper.index.json".to_string()
 }
-
 
 pub fn default_paper_path() -> String {
     "public/sample.pdf".to_string()

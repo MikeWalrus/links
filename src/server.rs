@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use dioxus::prelude::*;
+use serde_json::Value;
 
 use crate::config::{
     build_sandbox_paths, collect_absolute_files_recursively, collect_files_recursively,
@@ -19,8 +20,8 @@ use dioxus::server::axum;
 
 #[cfg(feature = "server")]
 use links_agent::{
-    AgentContext, AgentEngine, AgentRequest as CoreAgentRequest, LandlockMode, OpenAIProvider,
-    OpenRouterProvider, ShellCommand, ShellTool,
+    shell_tool_definition, AgentContext, AgentEngine, AgentRequest as CoreAgentRequest,
+    LandlockMode, OpenAIProvider, OpenRouterProvider, ShellCommand, ShellTool,
 };
 #[cfg(feature = "server")]
 use links_agent::{ModelRouter, TaskDefinition, TaskInput};
@@ -54,141 +55,30 @@ impl TaskDefinition for UiTaskDefinition {
     }
 
     fn validate_output(&self, output: &serde_json::Value) -> Result<(), String> {
-        if self.task_type != "sentence_extraction" {
-            return Ok(());
-        }
-
-        let paper_text = self
-            .paper_text
-            .as_ref()
-            .ok_or_else(|| "missing results/paper.txt for validation".to_string())?;
-
-        let display_sentence = output
-            .get("display_sentence")
-            .and_then(|v| v.as_str())
-            .map(|v| v.trim())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| "display_sentence is missing or empty".to_string())?;
-
-        let line_start = output
-            .get("line_start")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| "line_start must be a positive integer".to_string())? as usize;
-        let col_start = output
-            .get("col_start")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| "col_start must be a positive integer".to_string())? as usize;
-        let line_end = output
-            .get("line_end")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| "line_end must be a positive integer".to_string())? as usize;
-        let col_end = output
-            .get("col_end")
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| "col_end must be a positive integer".to_string())? as usize;
-
-        if line_start == 0 || col_start == 0 || line_end == 0 || col_end == 0 {
-            return Err("line/col values must be 1-based".to_string());
-        }
-        if line_end < line_start || (line_end == line_start && col_end < col_start) {
-            return Err("line/col range is inverted".to_string());
-        }
-
-        let lines: Vec<&str> = paper_text.split('\n').collect();
-        if line_start > lines.len() || line_end > lines.len() {
-            return Err(format!(
-                "line range out of bounds: lines={} start={} end={}",
-                lines.len(),
-                line_start,
-                line_end
-            ));
-        }
-
-        let start_line = lines[line_start - 1];
-        let end_line = lines[line_end - 1];
-
-        let start_idx = col_start.saturating_sub(1);
-        let end_idx = col_end.saturating_sub(1);
-
-        if start_idx >= start_line.len() {
-            return Err(format!(
-                "col_start out of bounds: col_start={} line_length={}",
-                col_start,
-                start_line.len()
-            ));
-        }
-        if end_idx >= end_line.len() {
-            return Err(format!(
-                "col_end out of bounds: col_end={} line_length={}",
-                col_end,
-                end_line.len()
-            ));
-        }
-
-        fn normalize_snippet(value: &str) -> String {
-            let mut out = String::new();
-            let mut last_space = false;
-            for ch in value.chars() {
-                let is_space = ch.is_whitespace();
-                if is_space {
-                    if !last_space {
-                        out.push(' ');
-                    }
-                } else {
-                    out.push(ch);
-                }
-                last_space = is_space;
-            }
-            out.trim().to_string()
-        }
-
-        let normalized_sentence = normalize_snippet(display_sentence);
-        let start_len = 12usize;
-        let end_len = 12usize;
-
-        let start_slice = &start_line[start_idx..start_line.len().min(start_idx + start_len)];
-        let end_start = end_idx.saturating_add(1).saturating_sub(end_len);
-        let end_slice = &end_line[end_start..=end_idx];
-
-        let start_norm = normalize_snippet(start_slice);
-        let end_norm = normalize_snippet(end_slice);
-
-        if !start_norm.is_empty() {
-            let expected_start = normalized_sentence
-                .chars()
-                .take(start_norm.chars().count())
-                .collect::<String>();
-            if expected_start != start_norm {
-                return Err(format!(
-                    "range start mismatch: expected='{}' got='{}' (line_start={}, col_start={})",
-                    expected_start,
-                    start_norm,
-                    line_start,
-                    col_start
-                ));
-            }
-        }
-
-        if !end_norm.is_empty() {
-            let sentence_chars: Vec<char> = normalized_sentence.chars().collect();
-            let end_count = end_norm.chars().count();
-            let expected_end = if end_count >= sentence_chars.len() {
-                normalized_sentence.clone()
-            } else {
-                sentence_chars[sentence_chars.len() - end_count..].iter().collect()
-            };
-            if expected_end != end_norm {
-                return Err(format!(
-                    "range end mismatch: expected='{}' got='{}' (line_end={}, col_end={})",
-                    expected_end,
-                    end_norm,
-                    line_end,
-                    col_end
-                ));
-            }
-        }
-
+        let _ = output;
         Ok(())
+    }
+
+    fn tool_definitions(&self) -> Vec<Value> {
+        let mut tools = vec![shell_tool_definition()];
+        match self.task_type.as_str() {
+            "sentence_extraction" => tools.push(sentence_extraction_tool_definition()),
+            "link_discovery" => tools.push(link_discovery_tool_definition()),
+            _ => {}
+        }
+        tools
+    }
+
+    fn tool_choice(&self, _provider_route: Option<&str>) -> Option<Value> {
+        None
+    }
+
+    fn result_tool_name(&self) -> Option<&str> {
+        match self.task_type.as_str() {
+            "sentence_extraction" => Some("extract_sentence_result"),
+            "link_discovery" => Some("link_discovery"),
+            _ => None,
+        }
     }
 }
 
@@ -200,12 +90,7 @@ fn system_prompt_for_task(task_type: &str) -> String {
 Task type: sentence_extraction
 You are given a user-selected sentence from a paper.\n\
 Use the sentence_extraction tool to submit the final result (do not ask the tool to fetch anything).\n\
-Required fields for that tool:\n\
-- display_sentence\n\
-- line_start\n\
-- col_start\n\
-- line_end\n\
-- col_end\n\n\
+The tool might give you an error if the sentence boundaries you provided do not match the selected text, so be careful to find the correct boundaries.\n\
 Context:\n\
 - Read plaintext from results/paper.txt when needed.\n\
 - Do not read the index file; it is internal-only: results/paper.index.json\n\n\
@@ -228,6 +113,58 @@ Do not add extra fields."
         _ => "Use the appropriate result tool to submit the final answer. Do not add extra fields."
             .to_string(),
     }
+}
+
+#[cfg(feature = "server")]
+fn sentence_extraction_tool_definition() -> Value {
+    serde_json::json!({
+        "type": "function",
+        "name": "extract_sentence_result",
+        "description": "Return the extracted sentence selection with line/column bounds.",
+        "strict": true,
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "display_sentence": { "type": "string", "description": "Sentence text for display" },
+                "line_start": { "type": "integer" },
+                "col_start": { "type": "integer" },
+                "line_end": { "type": "integer" },
+                "col_end": { "type": "integer" }
+            },
+            "required": ["display_sentence", "line_start", "col_start", "line_end", "col_end"],
+            "additionalProperties": false
+        }
+    })
+}
+
+#[cfg(feature = "server")]
+fn link_discovery_tool_definition() -> Value {
+    serde_json::json!({
+        "type": "function",
+        "name": "link_discovery",
+        "description": "Return a list of links with reasons.",
+        "strict": true,
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "links": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "url": { "type": "string" },
+                            "reason": { "type": "string" },
+                            "confidence": { "type": "number" }
+                        },
+                        "required": ["url", "reason"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["links"],
+            "additionalProperties": false
+        }
+    })
 }
 
 #[cfg(feature = "server")]

@@ -9,7 +9,10 @@ pub struct CodeTreeEntry {
     pub dir_path: Option<String>,
 }
 
-pub fn build_code_tree_entries(files: &[String], collapsed_dirs: &BTreeSet<String>) -> Vec<CodeTreeEntry> {
+pub fn build_code_tree_entries(
+    files: &[String],
+    collapsed_dirs: &BTreeSet<String>,
+) -> Vec<CodeTreeEntry> {
     let mut entries = Vec::new();
     let mut seen_dirs = BTreeSet::new();
     let mut sorted_files = files.to_vec();

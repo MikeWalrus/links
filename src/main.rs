@@ -20,7 +20,10 @@ fn main() {
         use dioxus::server::{axum, DioxusRouterExt, ServeConfig};
 
         let app = axum::Router::new()
-            .route("/ws/agent/{session_id}", axum::routing::get(crate::server::ws_agent_events))
+            .route(
+                "/ws/agent/{session_id}",
+                axum::routing::get(crate::server::ws_agent_events),
+            )
             .serve_dioxus_application(ServeConfig::new(), crate::app::App);
 
         Ok(app)
@@ -31,4 +34,3 @@ fn main() {
 fn main() {
     dioxus::launch(crate::app::App);
 }
-

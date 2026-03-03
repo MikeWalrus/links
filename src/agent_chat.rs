@@ -21,7 +21,11 @@ pub fn event_to_chat_items(event: &AgentEvent, next_id: &mut u64) -> Vec<AgentCh
                 expanded: false,
             });
         }
-        AgentEvent::ToolCall { name, call_id, arguments } => {
+        AgentEvent::ToolCall {
+            name,
+            call_id,
+            arguments,
+        } => {
             items.push(AgentChatItem {
                 id: take_next_id(next_id),
                 role: "tool".to_string(),
@@ -72,7 +76,10 @@ pub fn event_to_chat_items(event: &AgentEvent, next_id: &mut u64) -> Vec<AgentCh
                 expanded: false,
             });
         }
-        AgentEvent::Response { output_text, payload } => {
+        AgentEvent::Response {
+            output_text,
+            payload,
+        } => {
             items.push(AgentChatItem {
                 id: take_next_id(next_id),
                 role: "assistant".to_string(),

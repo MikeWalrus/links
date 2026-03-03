@@ -4,7 +4,11 @@ use wasm_bindgen::prelude::*;
 #[wasm_bindgen(module = "/js/pdf_bridge.js")]
 extern "C" {
     #[wasm_bindgen(catch, js_name = renderPdf)]
-    pub async fn js_render_pdf(url: String, root_id: String, on_click: Function) -> Result<(), JsValue>;
+    pub async fn js_render_pdf(
+        url: String,
+        root_id: String,
+        on_click: Function,
+    ) -> Result<(), JsValue>;
 
     #[wasm_bindgen(js_name = setHighlightedTokenIndexes)]
     pub fn js_set_highlighted_token_indexes(page: u32, token_indexes: JsValue);

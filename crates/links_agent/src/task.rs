@@ -20,4 +20,13 @@ pub trait TaskDefinition: Send + Sync {
     fn system_prompt(&self) -> String;
     fn instruction(&self, input: &TaskInput) -> String;
     fn validate_output(&self, output: &Value) -> Result<(), String>;
+    fn tool_definitions(&self) -> Vec<Value> {
+        Vec::new()
+    }
+    fn tool_choice(&self, _provider_route: Option<&str>) -> Option<Value> {
+        None
+    }
+    fn result_tool_name(&self) -> Option<&str> {
+        None
+    }
 }

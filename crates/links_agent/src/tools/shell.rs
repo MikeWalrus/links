@@ -1,10 +1,11 @@
+use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
 
 #[cfg(target_os = "linux")]
 use landlock::{
-    path_beneath_rules, Access, AccessFs, ABI, Ruleset, RulesetAttr, RulesetCreatedAttr,
+    path_beneath_rules, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, ABI,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -58,7 +59,9 @@ impl ShellTool {
         landlock_mode: LandlockMode,
     ) -> Result<ShellOutput, ShellError> {
         if command.program.trim().is_empty() {
-            return Err(ShellError::Spawn("shell command program is empty".to_string()));
+            return Err(ShellError::Spawn(
+                "shell command program is empty".to_string(),
+            ));
         }
         let mut cmd = Command::new(&command.program);
         cmd.args(&command.args);
@@ -87,7 +90,9 @@ impl ShellTool {
         landlock_mode: LandlockMode,
     ) -> Result<i32, ShellError> {
         if command.program.trim().is_empty() {
-            return Err(ShellError::Spawn("shell command program is empty".to_string()));
+            return Err(ShellError::Spawn(
+                "shell command program is empty".to_string(),
+            ));
         }
 
         let mut cmd = Command::new(&command.program);
@@ -105,6 +110,25 @@ impl ShellTool {
             .map_err(|e| ShellError::Spawn(format!("failed to run command: {e}")))?;
         Ok(status.code().unwrap_or_default())
     }
+}
+
+pub fn shell_tool_definition() -> Value {
+    serde_json::json!({
+        "type": "function",
+        "name": "shell",
+        "description": "Run a shell command on the host system and return stdout/stderr. Keep output short to save tokens (use pipes like head/tail/grep and read only what you need).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "program": { "type": "string", "description": "Executable to run" },
+                "args": { "type": "array", "items": { "type": "string" } },
+                "cwd": { "type": ["string", "null"], "description": "Working directory" },
+                "env": { "type": "object", "additionalProperties": { "type": "string" } }
+            },
+            "required": ["program"],
+            "additionalProperties": false
+        }
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -173,18 +197,10 @@ fn apply_landlock(
 
 #[cfg(target_os = "linux")]
 fn default_ro_paths() -> Vec<PathBuf> {
-    vec![
-        "/bin",
-        "/usr",
-        "/lib",
-        "/lib64",
-        "/etc",
-        "/proc",
-        "/dev",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .collect()
+    vec!["/bin", "/usr", "/lib", "/lib64", "/etc", "/proc", "/dev"]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect()
 }
 
 #[cfg(target_os = "linux")]

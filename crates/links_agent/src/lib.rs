@@ -7,6 +7,11 @@ pub mod tools;
 pub mod sandbox;
 
 pub use engine::{AgentContext, AgentEngine, AgentError, AgentEvent, AgentRequest, AgentResult};
-pub use provider::{ModelProvider, ModelRequest, ModelResponse, ModelRouter, ModelRouterError, OpenAIProvider, OpenRouterProvider, ToolCall};
+pub use provider::{
+    ModelProvider, ModelRequest, ModelResponse, ModelRouter, ModelRouterError, OpenAIProvider,
+    OpenRouterProvider, ToolCall,
+};
 pub use task::{TaskDefinition, TaskInput};
-pub use tools::shell::{LandlockMode, ShellCommand, ShellError, ShellOutput, ShellTool};
+pub use tools::shell::{
+    shell_tool_definition, LandlockMode, ShellCommand, ShellError, ShellOutput, ShellTool,
+};

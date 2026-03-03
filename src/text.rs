@@ -56,7 +56,9 @@ fn has_mid_sentence_boundary(text: &str) -> bool {
         }
 
         let mut j = i + 1;
-        while j < chars.len() && (chars[j].is_whitespace() || matches!(chars[j], '"' | '\'' | ')' | ']' )) {
+        while j < chars.len()
+            && (chars[j].is_whitespace() || matches!(chars[j], '"' | '\'' | ')' | ']'))
+        {
             j += 1;
         }
 
@@ -149,4 +151,3 @@ pub fn render_result_filename(template: &str) -> String {
         trimmed.to_string()
     }
 }
-

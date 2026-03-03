@@ -507,9 +507,12 @@ function resolveCharRangesByOffsets(startOffset, endOffset) {
 
   for (const entry of artifactState.index) {
     if (entry.char_end <= start || entry.char_start >= end) continue;
+    const overlapStart = Math.max(start, entry.char_start);
+    const overlapEnd = Math.min(end, entry.char_end);
+    if (overlapEnd <= overlapStart) continue;
     const current = byPage.get(entry.page) || { start: Number.POSITIVE_INFINITY, end: 0 };
-    current.start = Math.min(current.start, entry.char_start, start);
-    current.end = Math.max(current.end, entry.char_end, end);
+    current.start = Math.min(current.start, overlapStart);
+    current.end = Math.max(current.end, overlapEnd);
     byPage.set(entry.page, current);
   }
 

@@ -27,8 +27,8 @@ use crate::text::{
 };
 use crate::types::{
     AgentChatItem, AgentEventsResponse, AgentHighlightSpan, AgentLogEntry, AgentRequest,
-    AgentRequestStatus, AgentServerRequest, ClickPayload, PageSentenceModel,
-    SelectionLineColumns, SentenceExtractionOutput,
+    AgentRequestStatus, AgentServerRequest, ClickPayload, PageSentenceModel, SelectionLineColumns,
+    SentenceExtractionOutput,
 };
 use crate::util::{js_error_message, language_for_path, now_ms, short_path_label};
 
@@ -132,7 +132,10 @@ pub fn App() -> Element {
                             selected_doc_file.set(first_doc.clone());
                             match load_documentation_file(first_doc.clone()).await {
                                 Ok(doc) => documentation_content.set(doc.content),
-                                Err(err) => documentation_content.set(format!("Failed to load documentation '{}': {err}", first_doc)),
+                                Err(err) => documentation_content.set(format!(
+                                    "Failed to load documentation '{}': {err}",
+                                    first_doc
+                                )),
                             }
                         } else {
                             selected_doc_file.set(String::new());
@@ -143,11 +146,13 @@ pub fn App() -> Element {
                             selected_code_file.set(first.clone());
                             match load_code_file(first.clone()).await {
                                 Ok(file) => source_code.set(file.content),
-                                Err(err) => source_code.set(format!("Failed to load file '{}': {err}", first)),
+                                Err(err) => source_code
+                                    .set(format!("Failed to load file '{}': {err}", first)),
                             }
                         } else {
                             selected_code_file.set(String::new());
-                            source_code.set("No files found under configured code.dir.".to_string());
+                            source_code
+                                .set("No files found under configured code.dir.".to_string());
                         }
                         status.set(format!("Loading paper from {}", cfg.paper_path));
                         let mut pdf_url = pdf_url;
@@ -172,7 +177,9 @@ pub fn App() -> Element {
                     Err(err) => {
                         status.set(format!("links config load failed: {err}"));
                         code_root_label.set("Code Dir: load failed".to_string());
-                        source_code.set(format!("Failed to load repository files from config:\n{err}"));
+                        source_code.set(format!(
+                            "Failed to load repository files from config:\n{err}"
+                        ));
                     }
                 }
             });
@@ -273,8 +280,7 @@ pub fn App() -> Element {
                         next_log_id.set(log_id.saturating_add(1));
                         let body = format!(
                             "task_type={}\nmodel={}\nstatus=failed\nerror={err}",
-                            req_task,
-                            model_for_log
+                            req_task, model_for_log
                         );
                         agent_log.write().push(crate::types::AgentLogEntry {
                             id: log_id,
@@ -282,7 +288,8 @@ pub fn App() -> Element {
                             title: format!("Request #{} failed", task.req_id),
                             body,
                         });
-                        status_for_task.set(format!("Agent failed to start request #{}", task.req_id));
+                        status_for_task
+                            .set(format!("Agent failed to start request #{}", task.req_id));
                     }
                 }
             });
@@ -387,8 +394,14 @@ pub fn App() -> Element {
                     let mut items = agent_chat_items.read().clone();
                     let mut next_id = *next_chat_id.read();
                     for event in resp.events.iter() {
-                        if let (links_agent::AgentEvent::RequestStarted { system_prompt, model, .. }, Some(req_id)) =
-                            (event, *active_request_id.read())
+                        if let (
+                            links_agent::AgentEvent::RequestStarted {
+                                system_prompt,
+                                model,
+                                ..
+                            },
+                            Some(req_id),
+                        ) = (event, *active_request_id.read())
                         {
                             let mut requests = agent_requests.read().clone();
                             if let Some(req) = requests.iter_mut().find(|r| r.id == req_id) {
@@ -398,34 +411,63 @@ pub fn App() -> Element {
                             agent_requests.set(requests);
                         }
 
-                        if let (links_agent::AgentEvent::Response { output_text, .. }, Some(req_id)) = (event, *active_request_id.read()) {
-                            if let Ok(output_json) = serde_json::from_str::<serde_json::Value>(output_text) {
+                        if let (
+                            links_agent::AgentEvent::Response { output_text, .. },
+                            Some(req_id),
+                        ) = (event, *active_request_id.read())
+                        {
+                            if let Ok(output_json) =
+                                serde_json::from_str::<serde_json::Value>(output_text)
+                            {
                                 let mut requests = agent_requests.read().clone();
                                 if let Some(req) = requests.iter_mut().find(|r| r.id == req_id) {
                                     let mut resolved_spans: Vec<AgentHighlightSpan> = Vec::new();
                                     let mut links_count = 0usize;
                                     if req.task_type == "sentence_extraction" {
-                                        if let Ok(out) = serde_json::from_value::<SentenceExtractionOutput>(output_json.clone()) {
-                                            resolved_spans = js_resolve_agent_selection_to_highlights(
-                                                out.line_start,
-                                                out.col_start,
-                                                out.line_end,
-                                                out.col_end,
-                                                out.display_sentence.clone(),
+                                        if let Ok(out) =
+                                            serde_json::from_value::<SentenceExtractionOutput>(
+                                                output_json.clone(),
                                             )
-                                            .ok()
-                                            .and_then(|v| serde_wasm_bindgen::from_value::<Vec<AgentHighlightSpan>>(v).ok())
-                                            .unwrap_or_default();
+                                        {
+                                            resolved_spans =
+                                                js_resolve_agent_selection_to_highlights(
+                                                    out.line_start,
+                                                    out.col_start,
+                                                    out.line_end,
+                                                    out.col_end,
+                                                    out.display_sentence.clone(),
+                                                )
+                                                .ok()
+                                                .and_then(|v| {
+                                                    serde_wasm_bindgen::from_value::<
+                                                        Vec<AgentHighlightSpan>,
+                                                    >(
+                                                        v
+                                                    )
+                                                    .ok()
+                                                })
+                                                .unwrap_or_default();
                                             for span in &resolved_spans {
-                                                let js_indexes = serde_wasm_bindgen::to_value(&span.token_indexes)
-                                                    .unwrap_or(wasm_bindgen::JsValue::NULL);
-                                                js_set_agent_highlighted_token_indexes(span.page, js_indexes);
-                                                let empty_indexes = serde_wasm_bindgen::to_value(&Vec::<usize>::new())
-                                                    .unwrap_or(wasm_bindgen::JsValue::NULL);
-                                                js_set_highlighted_token_indexes(span.page, empty_indexes);
+                                                let js_indexes = serde_wasm_bindgen::to_value(
+                                                    &span.token_indexes,
+                                                )
+                                                .unwrap_or(wasm_bindgen::JsValue::NULL);
+                                                js_set_agent_highlighted_token_indexes(
+                                                    span.page, js_indexes,
+                                                );
+                                                let empty_indexes = serde_wasm_bindgen::to_value(
+                                                    &Vec::<usize>::new(),
+                                                )
+                                                .unwrap_or(wasm_bindgen::JsValue::NULL);
+                                                js_set_highlighted_token_indexes(
+                                                    span.page,
+                                                    empty_indexes,
+                                                );
                                             }
                                         }
-                                    } else if let Some(arr) = output_json.get("links").and_then(|v| v.as_array()) {
+                                    } else if let Some(arr) =
+                                        output_json.get("links").and_then(|v| v.as_array())
+                                    {
                                         links_count = arr.len();
                                     }
                                     req.response = serde_json::to_string_pretty(&output_json)
@@ -544,7 +586,9 @@ pub fn App() -> Element {
         });
     }
 
-    let make_on_click_payload: Rc<RefCell<dyn FnMut() -> Closure<dyn FnMut(wasm_bindgen::JsValue)>>> = {
+    let make_on_click_payload: Rc<
+        RefCell<dyn FnMut() -> Closure<dyn FnMut(wasm_bindgen::JsValue)>>,
+    > = {
         let mut sentence_models = sentence_models;
         let mut active_sentence = active_sentence;
         let mut status = status;
@@ -569,133 +613,150 @@ pub fn App() -> Element {
         Rc::new(RefCell::new(move || {
             let start_task = start_task.clone();
             Closure::<dyn FnMut(wasm_bindgen::JsValue)>::new(move |value: wasm_bindgen::JsValue| {
-            let payload: ClickPayload = match serde_wasm_bindgen::from_value(value) {
-                Ok(v) => v,
-                Err(_) => {
-                    status.set("Failed to decode click payload".to_string());
-                    return;
-                }
-            };
-
-            let signature = token_signature(&payload.tokens);
-            let mut model_map = sentence_models.write();
-            let model = model_map.entry(payload.page).or_insert_with(|| PageSentenceModel {
-                token_signature: signature,
-                token_count: payload.tokens.len(),
-                ranges: group_tokens_into_sentences(&payload.tokens),
-            });
-
-            if model.token_signature != signature || model.token_count != payload.tokens.len() {
-                *model = PageSentenceModel {
-                    token_signature: signature,
-                    token_count: payload.tokens.len(),
-                    ranges: group_tokens_into_sentences(&payload.tokens),
-                };
-            }
-
-            if let Some((idx, sentence)) = model
-                .ranges
-                .iter()
-                .enumerate()
-                .find(|(_, s)| payload.clicked_token_index >= s.start && payload.clicked_token_index < s.end)
-            {
-                active_sentence.write().insert(payload.page, idx);
-                let token_indexes: Vec<usize> = (sentence.start..sentence.end).collect();
-                let js_token_indexes = serde_wasm_bindgen::to_value(&token_indexes).unwrap_or(wasm_bindgen::JsValue::NULL);
-                js_set_highlighted_token_indexes(payload.page, js_token_indexes);
-                let sentence_text = sentence_text_from_range(&payload.tokens, sentence);
-                selected_sentence.set(sentence_text.clone());
-                let selection_coords = match js_get_selection_line_columns(payload.page, sentence.start, sentence.end) {
-                    Ok(value) => serde_wasm_bindgen::from_value::<SelectionLineColumns>(value).ok(),
-                    Err(_) => None,
-                };
-                let (line_start, col_start, line_end, col_end) = if let Some(ref coords) = selection_coords {
-                    (coords.line_start, coords.col_start, coords.line_end, coords.col_end)
-                } else {
-                    (1, 1, 1, 1)
-                };
-                let instruction = build_selection_instruction(
-                    selection_coords.as_ref(),
-                    &sentence_text,
-                );
-                selection_instruction.set(instruction.clone());
-
-                let req_id = *next_agent_request_id.read();
-                let req_task = selected_task.read().clone();
-                let created_ms = now_ms();
-                next_agent_request_id.set(req_id.saturating_add(1));
-                {
-                    let mut reqs = agent_requests.write();
-                    for req in reqs.iter_mut() {
-                        req.expanded = false;
+                let payload: ClickPayload = match serde_wasm_bindgen::from_value(value) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        status.set("Failed to decode click payload".to_string());
+                        return;
                     }
-                    reqs.insert(
-                        0,
-                        AgentRequest {
-                            id: req_id,
-                            status: AgentRequestStatus::Pending,
-                            task_type: req_task.clone(),
-                            created_ms,
-                            completed_ms: None,
-                            selection_text: sentence_text.clone(),
-                            line_start,
-                            col_start,
-                            line_end,
-                            col_end,
-                            instruction: instruction.clone(),
-                            system_prompt: String::new(),
-                            model: model_for_task(&req_task),
-                            response: "Waiting for agent response...".to_string(),
-                            context_snapshot: String::new(),
-                            shell_outputs: Vec::new(),
-                            error: None,
-                            resolved_spans: Vec::new(),
-                            links_count: 0,
-                            expanded: true,
-                        },
-                    );
-                }
-
-                let task = QueuedAgentTask {
-                    req_id,
-                    req_task: req_task.clone(),
-                    instruction: instruction.clone(),
-                    sentence_text: sentence_text.clone(),
-                    line_start,
-                    col_start,
-                    line_end,
-                    col_end,
                 };
 
-                if active_request_id.read().is_some() && !*agent_done.read() {
-                    let mut queue = pending_tasks.write();
-                    queue.push(task.clone());
-                    let queued_count = queue.len();
-                    let log_id = *next_log_id.read();
-                    next_log_id.set(log_id.saturating_add(1));
-                    let body = format!(
+                let signature = token_signature(&payload.tokens);
+                let mut model_map = sentence_models.write();
+                let model = model_map
+                    .entry(payload.page)
+                    .or_insert_with(|| PageSentenceModel {
+                        token_signature: signature,
+                        token_count: payload.tokens.len(),
+                        ranges: group_tokens_into_sentences(&payload.tokens),
+                    });
+
+                if model.token_signature != signature || model.token_count != payload.tokens.len() {
+                    *model = PageSentenceModel {
+                        token_signature: signature,
+                        token_count: payload.tokens.len(),
+                        ranges: group_tokens_into_sentences(&payload.tokens),
+                    };
+                }
+
+                if let Some((idx, sentence)) = model.ranges.iter().enumerate().find(|(_, s)| {
+                    payload.clicked_token_index >= s.start && payload.clicked_token_index < s.end
+                }) {
+                    active_sentence.write().insert(payload.page, idx);
+                    let token_indexes: Vec<usize> = (sentence.start..sentence.end).collect();
+                    let js_token_indexes = serde_wasm_bindgen::to_value(&token_indexes)
+                        .unwrap_or(wasm_bindgen::JsValue::NULL);
+                    js_set_highlighted_token_indexes(payload.page, js_token_indexes);
+                    let sentence_text = sentence_text_from_range(&payload.tokens, sentence);
+                    selected_sentence.set(sentence_text.clone());
+                    let selection_coords = match js_get_selection_line_columns(
+                        payload.page,
+                        sentence.start,
+                        sentence.end,
+                    ) {
+                        Ok(value) => {
+                            serde_wasm_bindgen::from_value::<SelectionLineColumns>(value).ok()
+                        }
+                        Err(_) => None,
+                    };
+                    let (line_start, col_start, line_end, col_end) =
+                        if let Some(ref coords) = selection_coords {
+                            (
+                                coords.line_start,
+                                coords.col_start,
+                                coords.line_end,
+                                coords.col_end,
+                            )
+                        } else {
+                            (1, 1, 1, 1)
+                        };
+                    let instruction =
+                        build_selection_instruction(selection_coords.as_ref(), &sentence_text);
+                    selection_instruction.set(instruction.clone());
+
+                    let req_id = *next_agent_request_id.read();
+                    let req_task = selected_task.read().clone();
+                    let created_ms = now_ms();
+                    next_agent_request_id.set(req_id.saturating_add(1));
+                    {
+                        let mut reqs = agent_requests.write();
+                        for req in reqs.iter_mut() {
+                            req.expanded = false;
+                        }
+                        reqs.insert(
+                            0,
+                            AgentRequest {
+                                id: req_id,
+                                status: AgentRequestStatus::Pending,
+                                task_type: req_task.clone(),
+                                created_ms,
+                                completed_ms: None,
+                                selection_text: sentence_text.clone(),
+                                line_start,
+                                col_start,
+                                line_end,
+                                col_end,
+                                instruction: instruction.clone(),
+                                system_prompt: String::new(),
+                                model: model_for_task(&req_task),
+                                response: "Waiting for agent response...".to_string(),
+                                context_snapshot: String::new(),
+                                shell_outputs: Vec::new(),
+                                error: None,
+                                resolved_spans: Vec::new(),
+                                links_count: 0,
+                                expanded: true,
+                            },
+                        );
+                    }
+
+                    let task = QueuedAgentTask {
+                        req_id,
+                        req_task: req_task.clone(),
+                        instruction: instruction.clone(),
+                        sentence_text: sentence_text.clone(),
+                        line_start,
+                        col_start,
+                        line_end,
+                        col_end,
+                    };
+
+                    if active_request_id.read().is_some() && !*agent_done.read() {
+                        let mut queue = pending_tasks.write();
+                        queue.push(task.clone());
+                        let queued_count = queue.len();
+                        let log_id = *next_log_id.read();
+                        next_log_id.set(log_id.saturating_add(1));
+                        let body = format!(
                         "task_type={req_task}\nmodel={}\nselection=\"{}\"\nline_start={line_start} col_start={col_start}\nline_end={line_end} col_end={col_end}\n\nInstruction:\n{instruction}",
                         model_for_task(&req_task),
                         sentence_text
                     );
-                    agent_log.write().push(crate::types::AgentLogEntry {
-                        id: log_id,
-                        created_ms: now_ms(),
-                        title: format!("Request #{req_id} queued"),
-                        body,
-                    });
-                    status.set(format!("Queued request #{req_id} ({} pending)", queued_count));
+                        agent_log.write().push(crate::types::AgentLogEntry {
+                            id: log_id,
+                            created_ms: now_ms(),
+                            title: format!("Request #{req_id} queued"),
+                            body,
+                        });
+                        status.set(format!(
+                            "Queued request #{req_id} ({} pending)",
+                            queued_count
+                        ));
+                    } else {
+                        start_task.borrow_mut()(task);
+                    }
+                    status.set(format!(
+                        "Highlighted sentence {} on page {}",
+                        idx + 1,
+                        payload.page
+                    ));
                 } else {
-                    start_task.borrow_mut()(task);
+                    status.set(format!(
+                        "No sentence range found for token {} on page {}",
+                        payload.clicked_token_index, payload.page
+                    ));
                 }
-                status.set(format!("Highlighted sentence {} on page {}", idx + 1, payload.page));
-            } else {
-                status.set(format!(
-                    "No sentence range found for token {} on page {}",
-                    payload.clicked_token_index, payload.page
-                ));
-            }
-        })
+            })
         }))
     };
 
@@ -740,7 +801,8 @@ pub fn App() -> Element {
                 match js_render_pdf(pdf_url, "pdf-root".to_string(), on_click_ref).await {
                     Ok(()) => {
                         if *active_pdf_render_job_for_task.read() == job_id {
-                            status_for_task.set("Paper loaded. Click text to discover links.".to_string());
+                            status_for_task
+                                .set("Paper loaded. Click text to discover links.".to_string());
                         }
                     }
                     Err(err) => {
@@ -1263,9 +1325,7 @@ fn model_for_task(_task_type: &str) -> String {
 fn build_ws_url(session_id: &str) -> String {
     let window = web_sys::window().expect("window must be available");
     let location = window.location();
-    let protocol = location
-        .protocol()
-        .unwrap_or_else(|_| "http:".to_string());
+    let protocol = location.protocol().unwrap_or_else(|_| "http:".to_string());
     let host = location.host().unwrap_or_else(|_| "localhost".to_string());
     let ws_protocol = if protocol == "https:" { "wss" } else { "ws" };
     format!("{ws_protocol}://{host}/ws/agent/{session_id}")

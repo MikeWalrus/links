@@ -84,8 +84,8 @@ impl OpenAIProvider {
     }
 
     pub fn from_env_with_base(endpoint: Option<&str>) -> Result<Self, String> {
-        let api_key = std::env::var("OPENAI_API_KEY")
-            .map_err(|_| "OPENAI_API_KEY is not set".to_string())?;
+        let api_key =
+            std::env::var("OPENAI_API_KEY").map_err(|_| "OPENAI_API_KEY is not set".to_string())?;
         if let Some(base) = endpoint {
             Ok(Self::with_endpoint(api_key, base))
         } else if let Ok(base) = std::env::var("OPENAI_API_BASE") {
@@ -156,7 +156,8 @@ impl ModelProvider for OpenAIProvider {
                     if item_type == "message" {
                         if let Some(content) = item.get("content").and_then(|v| v.as_array()) {
                             for part in content {
-                                if part.get("type").and_then(|v| v.as_str()) == Some("output_text") {
+                                if part.get("type").and_then(|v| v.as_str()) == Some("output_text")
+                                {
                                     if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
                                         output_text = Some(text.to_string());
                                     }
@@ -164,10 +165,26 @@ impl ModelProvider for OpenAIProvider {
                             }
                         }
                     } else if item_type == "function_call" {
-                        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                        let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                        let arguments = item.get("arguments").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                        let id = item
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let name = item
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let arguments = item
+                            .get("arguments")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
                         tool_calls.push(ToolCall {
                             id,
                             call_id,
@@ -242,7 +259,8 @@ impl ModelProvider for OpenRouterProvider {
                     if item_type == "message" {
                         if let Some(content) = item.get("content").and_then(|v| v.as_array()) {
                             for part in content {
-                                if part.get("type").and_then(|v| v.as_str()) == Some("output_text") {
+                                if part.get("type").and_then(|v| v.as_str()) == Some("output_text")
+                                {
                                     if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
                                         output_text = Some(text.to_string());
                                     }
@@ -250,10 +268,26 @@ impl ModelProvider for OpenRouterProvider {
                             }
                         }
                     } else if item_type == "function_call" {
-                        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                        let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                        let name = item.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                        let arguments = item.get("arguments").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                        let id = item
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let name = item
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let arguments = item
+                            .get("arguments")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
                         tool_calls.push(ToolCall {
                             id,
                             call_id,
@@ -262,9 +296,20 @@ impl ModelProvider for OpenRouterProvider {
                             tool_type: "function".to_string(),
                         });
                     } else if item_type == "shell_call" {
-                        let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                        let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                        let action = item.get("action").cloned().unwrap_or_else(|| serde_json::json!({}));
+                        let id = item
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let action = item
+                            .get("action")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
                         let arguments = action.to_string();
                         tool_calls.push(ToolCall {
                             id,
@@ -428,11 +473,7 @@ impl ModelRouter {
         }
     }
 
-    pub fn register(
-        &mut self,
-        route_name: impl Into<String>,
-        provider: Arc<dyn ModelProvider>,
-    ) {
+    pub fn register(&mut self, route_name: impl Into<String>, provider: Arc<dyn ModelProvider>) {
         self.routes.insert(route_name.into(), provider);
     }
 
@@ -463,7 +504,9 @@ impl ModelRouter {
         request: ModelRequest,
     ) -> Result<ModelResponse, ModelRouterError> {
         let provider = self.resolve(route_name)?;
-        provider.complete(request).map_err(ModelRouterError::Provider)
+        provider
+            .complete(request)
+            .map_err(ModelRouterError::Provider)
     }
 
     pub fn build_request_payload(
@@ -488,9 +531,9 @@ impl ModelRouter {
                 "model requested tool calls but tool handling was not provided".to_string(),
             ));
         }
-        let content = response
-            .output_text
-            .ok_or_else(|| ModelRouterError::Provider("openrouter response missing output content".to_string()))?;
+        let content = response.output_text.ok_or_else(|| {
+            ModelRouterError::Provider("openrouter response missing output content".to_string())
+        })?;
         serde_json::from_str(&content).map_err(|e| {
             let max_len = 2000usize;
             let mut snippet = content.clone();
