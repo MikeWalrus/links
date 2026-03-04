@@ -119,7 +119,9 @@ pub fn tool_definition_value(definition: ToolDefinition) -> Value {
 }
 
 pub fn schemars_parameters<T: schemars::JsonSchema>() -> ToolParameters {
-    ToolParameters::SchemarsSchema(schemars::schema::Schema::Object(
-        schemars::schema_for!(T).schema,
-    ))
+    let settings = schemars::gen::SchemaSettings::default().with(|s| {
+        s.inline_subschemas = true;
+    });
+    let schema = settings.into_generator().into_root_schema_for::<T>().schema;
+    ToolParameters::SchemarsSchema(schemars::schema::Schema::Object(schema))
 }

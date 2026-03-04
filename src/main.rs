@@ -4,6 +4,7 @@ mod cli;
 mod code_tree;
 mod config;
 mod js_bridge;
+mod paper_code_links;
 mod server;
 mod styles;
 mod task_specs;

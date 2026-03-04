@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-default = ["server"]
+default = ["web"]
 web = ["dioxus/lib", "dioxus/launch", "dioxus/fullstack", "dioxus/web"]
 server = ["dioxus/lib", "dioxus/launch", "dioxus/fullstack", "dioxus/server"]
 

@@ -28,8 +28,8 @@ use crate::text::{
 };
 use crate::types::{
     AgentChatItem, AgentEventsResponse, AgentHighlightSpan, AgentLogEntry, AgentRequest,
-    AgentRequestStatus, AgentServerRequest, ClickPayload, LinkDiscoveryOutput, PageSentenceModel,
-    SelectionLineColumns, SentenceExtractionOutput,
+    AgentRequestStatus, AgentServerRequest, ClickPayload, LinkDiscoveryOutput,
+    PageSentenceModel, SelectionLineColumns, SentenceExtractionOutput,
 };
 use crate::util::{js_error_message, language_for_path, now_ms, short_path_label};
 
@@ -78,7 +78,7 @@ pub fn App() -> Element {
     let status = use_signal(|| "Load a paper and click text to discover links.".to_string());
     let selected_sentence = use_signal(String::new);
     let selection_instruction = use_signal(String::new);
-    let mut selected_task = use_signal(|| "sentence_extraction".to_string());
+    let mut selected_task = use_signal(|| "link_discovery".to_string());
     let agent_requests = use_signal(Vec::<AgentRequest>::new);
     let next_agent_request_id = use_signal(|| 1_u64);
     let agent_log = use_signal(Vec::<AgentLogEntry>::new);
@@ -476,6 +476,37 @@ pub fn App() -> Element {
                                         serde_json::from_str::<LinkDiscoveryOutput>(output_text)
                                     {
                                         links_count = out.links.len();
+                                        resolved_spans =
+                                            js_resolve_agent_selection_to_highlights(
+                                                out.sentence.line_start,
+                                                out.sentence.col_start,
+                                                out.sentence.line_end,
+                                                out.sentence.col_end,
+                                                out.sentence.display_sentence.clone(),
+                                            )
+                                            .ok()
+                                            .and_then(|v| {
+                                                serde_wasm_bindgen::from_value::<
+                                                    Vec<AgentHighlightSpan>,
+                                                >(v)
+                                                .ok()
+                                            })
+                                            .unwrap_or_default();
+                                        for span in &resolved_spans {
+                                            let js_indexes =
+                                                serde_wasm_bindgen::to_value(&span.token_indexes)
+                                                    .unwrap_or(wasm_bindgen::JsValue::NULL);
+                                            js_set_agent_highlighted_token_indexes(
+                                                span.page, js_indexes,
+                                            );
+                                            let empty_indexes =
+                                                serde_wasm_bindgen::to_value(&Vec::<usize>::new())
+                                                    .unwrap_or(wasm_bindgen::JsValue::NULL);
+                                            js_set_highlighted_token_indexes(
+                                                span.page,
+                                                empty_indexes,
+                                            );
+                                        }
                                     }
                                 }
                                 req.response = output_text.to_string();
@@ -676,12 +707,12 @@ pub fn App() -> Element {
                         } else {
                             (1, 1, 1, 1)
                         };
+                    let req_task = selected_task.read().clone();
                     let instruction =
-                        build_selection_instruction(selection_coords.as_ref(), &sentence_text);
+                        build_selection_instruction(&req_task, selection_coords.as_ref(), &sentence_text);
                     selection_instruction.set(instruction.clone());
 
                     let req_id = *next_agent_request_id.read();
-                    let req_task = selected_task.read().clone();
                     let created_ms = now_ms();
                     next_agent_request_id.set(req_id.saturating_add(1));
                     {
@@ -828,7 +859,13 @@ pub fn App() -> Element {
     let filtered_chat_items: Vec<AgentChatItem> = chat_items
         .iter()
         .filter(|item| {
-            item.role == "separator" || filter_value == "all" || item.role == filter_value
+            let role = item.role.as_str();
+            role == "separator"
+                || filter_value == "all"
+                || role == filter_value
+                || (filter_value == "tool"
+                    && (role == "tool-call" || role == "tool-result"))
+                || (filter_value == "network" && role == "network")
         })
         .cloned()
         .collect();
@@ -861,8 +898,8 @@ pub fn App() -> Element {
                         let next = evt.value().to_string();
                         selected_task.set(next.clone());
                     },
-                    option { value: "sentence_extraction", "sentence_extraction" }
                     option { value: "link_discovery", "link_discovery" }
+                    option { value: "sentence_extraction", "sentence_extraction" }
                 }
                 button {
                     onclick: move |_| {
@@ -1165,6 +1202,14 @@ pub fn App() -> Element {
                                     "System"
                                 }
                                 button {
+                                    class: if *chat_filter.read() == "network" { "agent-chip active" } else { "agent-chip" },
+                                    onclick: {
+                                        let mut chat_filter = chat_filter;
+                                        move |_| chat_filter.set("network".to_string())
+                                    },
+                                    "Network"
+                                }
+                                button {
                                     class: if *chat_filter.read() == "error" { "agent-chip active" } else { "agent-chip" },
                                     onclick: {
                                         let mut chat_filter = chat_filter;
@@ -1267,6 +1312,53 @@ pub fn App() -> Element {
                                     if item.role == "separator" {
                                         div { class: "agent-separator",
                                             span { "{item.title}" }
+                                        }
+                                    } else if item.role == "tool-call"
+                        || item.role == "tool-result"
+                        || item.role == "network"
+                    {
+                                        div {
+                                            class: format!("tool-row tool-row-{}", item.role),
+                                            onclick: {
+                                                let mut agent_detail_title = agent_detail_title;
+                                                let mut agent_detail_content = agent_detail_content;
+                                                let title = item.title.clone();
+                                                let raw = item.raw.clone();
+                                                let payload = item.payload.clone();
+                                                move |_| {
+                                                    let content = match payload.clone() {
+                                                        Some(p) if !p.is_empty() => {
+                                                            format!("{raw}\n\npayload:\n{p}")
+                                                        }
+                                                        _ => raw.clone(),
+                                                    };
+                                                    agent_detail_title.set(title.clone());
+                                                    agent_detail_content.set(content);
+                                                }
+                                            },
+                                            if item.role == "tool-call" {
+                                                span { class: "tool-name", "{item.title}" }
+                                                if !item.summary.is_empty() {
+                                                    span { class: "tool-cmd", "{item.summary}" }
+                                                }
+                                            } else if item.role == "tool-result" {
+                                                span {
+                                                    class: if item.title.starts_with('✓') {
+                                                        "tool-status tool-ok"
+                                                    } else {
+                                                        "tool-status tool-err"
+                                                    },
+                                                    "{item.title}"
+                                                }
+                                                if !item.summary.is_empty() {
+                                                    span { class: "tool-output", "{item.summary}" }
+                                                }
+                                            } else {
+                                                span { class: "network-arrow", "{item.title}" }
+                                                if !item.summary.is_empty() {
+                                                    span { class: "tool-output", "{item.summary}" }
+                                                }
+                                            }
                                         }
                                     } else {
                                         div { class: format!("agent-card agent-card-{}", item.role),

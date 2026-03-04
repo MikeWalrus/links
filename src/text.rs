@@ -124,6 +124,7 @@ pub fn sentence_char_range(tokens: &[TokenInfo], range: &SentenceRange) -> (usiz
 }
 
 pub fn build_selection_instruction(
+    task_type: &str,
     selection: Option<&SelectionLineColumns>,
     sentence_text: &str,
 ) -> String {
@@ -136,7 +137,7 @@ pub fn build_selection_instruction(
         "- line_start=(unavailable)\n- col_start=(unavailable)\n- line_end=(unavailable)\n- col_end=(unavailable)".to_string()
     };
     format!(
-        "Handle a sentence_extraction task:\n\
+        "Handle a {task_type} task:\n\
 Selection:\n\
 {location}\n\
 - selected_text=\"{sentence_text}\""

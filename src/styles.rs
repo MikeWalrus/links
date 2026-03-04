@@ -468,6 +468,79 @@ pub const APP_CSS: &str = r#"
       gap: 0.35rem;
       flex-wrap: wrap;
     }
+    .tool-row {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      padding: 0.15rem 0.5rem;
+      border-radius: 4px;
+      cursor: pointer;
+      min-height: 20px;
+      overflow: hidden;
+    }
+    .tool-row:hover { background: #f1f5f9; }
+    .tool-row-tool-call {
+      border-left: 2px solid #86efac;
+      padding-left: 0.55rem;
+    }
+    .tool-row-tool-result {
+      border-left: 2px solid #e2e8f0;
+      padding-left: 0.55rem;
+      margin-left: 1.1rem;
+      margin-top: -0.05rem;
+    }
+    .tool-row-network {
+      border-left: 2px solid #bfdbfe;
+      padding-left: 0.55rem;
+      opacity: 0.75;
+    }
+    .tool-row-network:hover { opacity: 1; }
+    .network-arrow {
+      font-size: 11px;
+      font-weight: 700;
+      color: #3b82f6;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      flex-shrink: 0;
+    }
+    .tool-name {
+      font-size: 10px;
+      font-weight: 700;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: #166534;
+      background: #dcfce7;
+      padding: 0.05rem 0.4rem;
+      border-radius: 3px;
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+    .tool-cmd {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      color: #1e293b;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex: 1;
+      min-width: 0;
+    }
+    .tool-status {
+      font-size: 11px;
+      font-weight: 700;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      flex-shrink: 0;
+    }
+    .tool-ok  { color: #16a34a; }
+    .tool-err { color: #dc2626; }
+    .tool-output {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      color: #64748b;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex: 1;
+      min-width: 0;
+    }
     .agent-separator {
       display: flex;
       align-items: center;

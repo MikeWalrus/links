@@ -296,7 +296,7 @@ impl AgentEngine {
         let mut final_output: Option<Value> = None;
         let mut used_result_tool = false;
         let mut tool_rounds = 0u32;
-        let max_tool_rounds = 10u32;
+        let max_tool_rounds = 100u32;
 
         'tool_loop: while tool_rounds < max_tool_rounds {
             let tool_choice = req

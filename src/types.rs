@@ -1,4 +1,5 @@
 use links_agent::AgentEvent;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -179,7 +180,8 @@ pub struct AgentHighlightSpan {
     pub token_indexes: Vec<usize>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct SentenceExtractionOutput {
     pub display_sentence: String,
     pub line_start: usize,
@@ -188,14 +190,99 @@ pub struct SentenceExtractionOutput {
     pub col_end: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct DiscoveredCodeLink {
+    pub rel_path: String,
+    pub line_start: usize,
+    pub col_start: usize,
+    pub line_end: usize,
+    pub col_end: usize,
+    pub display_snippet: String,
+    pub matches: bool,
+    pub note: String,
+}
+
+/// Output of a `link_discovery` task.
+/// Embeds `SentenceExtractionOutput` so the app can reuse the same span-resolution path.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct LinkDiscoveryOutput {
-    pub links: Vec<LinkDiscoveryItem>,
+    pub sentence: SentenceExtractionOutput,
+    pub links: Vec<DiscoveredCodeLink>,
+}
+
+/// Sentence location in a PDF (page + token indexes + mirrored plaintext coords).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PaperAnchor {
+    pub page: u32,
+    /// Token indexes on this page (matches `AgentHighlightSpan`).
+    pub token_indexes: Vec<usize>,
+    pub display_text: String,
+    pub plaintext_line_start: usize,
+    pub plaintext_col_start: usize,
+    pub plaintext_line_end: usize,
+    pub plaintext_col_end: usize,
+}
+
+/// Span in a plain-text documentation file (README, spec, etc.).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DocAnchor {
+    /// Path relative to the project root.
+    pub rel_path: String,
+    pub line_start: usize,
+    pub col_start: usize,
+    pub line_end: usize,
+    pub col_end: usize,
+    pub display_text: String,
+}
+
+/// The source (non-code) side of a link — either a PDF paper or a text doc.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum SourceAnchor {
+    Paper(PaperAnchor),
+    Doc(DocAnchor),
+}
+
+/// Identifies a span within a source code file.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CodeAnchor {
+    /// Path relative to the configured code root.
+    pub rel_path: String,
+    pub line_start: usize,
+    pub col_start: usize,
+    pub line_end: usize,
+    pub col_end: usize,
+    pub display_snippet: String,
+}
+
+/// A stored link between a source location (paper or doc) and a code span.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceCodeLink {
+    pub id: u64,
+    pub created_ms: u64,
+    pub source: SourceAnchor,
+    pub code: CodeAnchor,
+    /// Whether the source description and the code actually agree.
+    pub matches: bool,
+    pub note: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct LinkDiscoveryItem {
-    pub url: String,
-    pub reason: String,
-    pub confidence: Option<f64>,
+pub struct SaveLinkRequest {
+    pub source: SourceAnchor,
+    pub code: CodeAnchor,
+    pub matches: bool,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SaveLinkResponse {
+    pub id: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QueryLinksResponse {
+    pub links: Vec<SourceCodeLink>,
 }
