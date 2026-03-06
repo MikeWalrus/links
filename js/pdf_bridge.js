@@ -1152,6 +1152,25 @@ export function setupSplineTooltip(overlayId, tooltipId) {
     container.scrollTop += delta;
   }
 
+  function isElementVisibleInContainer(container, target) {
+    if (!container || !target) return false;
+    const cr = container.getBoundingClientRect();
+    const tr = target.getBoundingClientRect();
+    // Treat partially visible as visible to avoid jumpy behavior.
+    return tr.bottom >= cr.top + 4 && tr.top <= cr.bottom - 4;
+  }
+
+  function alignFromTargetPosition(container, target, fallback = 'center') {
+    if (!container || !target) return fallback;
+    const cr = container.getBoundingClientRect();
+    const tr = target.getBoundingClientRect();
+    // If any part starts above or ends below the viewport, snap to that edge
+    // instead of centering. This keeps top/bottom targets predictable.
+    if (tr.top < cr.top + 4) return 'start';
+    if (tr.bottom > cr.bottom - 4) return 'end';
+    return fallback;
+  }
+
   function findFileEntryForLinkId(linkId) {
     const entries = document.querySelectorAll('.file-entry[data-link-ids]');
     for (const el of entries) {
@@ -1180,7 +1199,10 @@ export function setupSplineTooltip(overlayId, tooltipId) {
       .map((id) => document.querySelector(`.code-link-highlight[data-link-id="${id}"]`))
       .find(Boolean);
     if (firstOverlay && codeView) {
-      scrollIntoContainer(codeView, firstOverlay, align);
+      if (isElementVisibleInContainer(codeView, firstOverlay)) {
+        return;
+      }
+      scrollIntoContainer(codeView, firstOverlay, alignFromTargetPosition(codeView, firstOverlay, align));
       return;
     }
 
@@ -1205,7 +1227,11 @@ export function setupSplineTooltip(overlayId, tooltipId) {
         .find(Boolean);
       const codeViewNow = document.getElementById('code-view');
       if (overlay && codeViewNow) {
-        scrollIntoContainer(codeViewNow, overlay, align);
+        if (isElementVisibleInContainer(codeViewNow, overlay)) {
+          window.clearInterval(timer);
+          return;
+        }
+        scrollIntoContainer(codeViewNow, overlay, alignFromTargetPosition(codeViewNow, overlay, align));
         window.clearInterval(timer);
         return;
       }
