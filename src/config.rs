@@ -26,6 +26,8 @@ pub struct ResultPathsSection {
     pub text_filename: String,
     #[serde(default = "default_result_index_filename")]
     pub index_filename: String,
+    #[serde(default = "default_links_filename")]
+    pub links_filename: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Default)]
@@ -54,6 +56,8 @@ pub struct AgentSection {
     pub model: String,
     #[serde(default)]
     pub openai_api_base: Option<String>,
+    #[serde(default)]
+    pub basic_auth_username: Option<String>,
 }
 
 pub fn load_result_paths() -> ResultPathsSection {
@@ -70,6 +74,7 @@ pub fn load_file_locations() -> (FileLocationsConfig, PathBuf) {
             base_dir: default_result_base_dir(),
             text_filename: default_result_text_filename(),
             index_filename: default_result_index_filename(),
+            links_filename: default_links_filename(),
         },
         paper: PaperSection {
             path: default_paper_path(),
@@ -84,6 +89,7 @@ pub fn load_file_locations() -> (FileLocationsConfig, PathBuf) {
             provider: default_agent_provider(),
             model: default_agent_model(),
             openai_api_base: None,
+            basic_auth_username: None,
         },
     };
 
@@ -258,6 +264,10 @@ pub fn collect_absolute_files_recursively(
         }
     }
     Ok(())
+}
+
+pub fn default_links_filename() -> String {
+    "links.toml".to_string()
 }
 
 pub fn default_result_base_dir() -> String {

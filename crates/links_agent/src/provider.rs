@@ -514,6 +514,205 @@ impl OpenRouterProvider {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct BasicAuthProvider {
+    username: String,
+    password: String,
+    endpoint: String,
+    timeout: Duration,
+}
+
+impl BasicAuthProvider {
+    pub fn new(
+        username: impl Into<String>,
+        password: impl Into<String>,
+        endpoint: impl Into<String>,
+    ) -> Self {
+        Self {
+            username: username.into(),
+            password: password.into(),
+            endpoint: endpoint.into(),
+            timeout: Duration::from_secs(120),
+        }
+    }
+
+    /// Reads `LM_USERNAME` and `LM_PASSWORD` from the environment.
+    /// `username_override` takes precedence over `LM_USERNAME`.
+    /// `endpoint` is required when using basic auth (no sensible default).
+    pub fn from_env(
+        username_override: Option<&str>,
+        endpoint: &str,
+    ) -> Result<Self, String> {
+        let username = username_override
+            .map(|s| s.to_string())
+            .or_else(|| std::env::var("LM_USERNAME").ok())
+            .unwrap_or_default();
+        let password = std::env::var("LM_PASSWORD")
+            .map_err(|_| "LM_PASSWORD is not set".to_string())?;
+        Ok(Self::new(username, password, endpoint))
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl ModelProvider for BasicAuthProvider {
+    fn complete(&self, _request: ModelRequest) -> Result<ModelResponse, String> {
+        Err("BasicAuthProvider is not available in wasm builds".to_string())
+    }
+
+    fn build_request_payload(&self, _request: &ModelRequest) -> Result<Value, String> {
+        Err("BasicAuthProvider is not available in wasm builds".to_string())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ModelProvider for BasicAuthProvider {
+    fn complete(&self, request: ModelRequest) -> Result<ModelResponse, String> {
+        let body = self.build_openai_request_body(&request);
+
+        let client = reqwest::blocking::Client::builder()
+            .timeout(self.timeout)
+            .build()
+            .map_err(|e| format!("failed to build http client: {e}"))?;
+
+        let resp = client
+            .post(&self.endpoint)
+            .basic_auth(&self.username, Some(&self.password))
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .json(&body)
+            .send()
+            .map_err(|e| format!("basic auth request failed: {e}"))?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().unwrap_or_default();
+            return Err(format!("basic auth api error {status}: {text}"));
+        }
+
+        let response_json: Value = resp
+            .json()
+            .map_err(|e| format!("invalid basic auth response json: {e}"))?;
+
+        let mut output_text = None;
+        let mut tool_calls = Vec::new();
+
+        if let Some(items) = response_json.get("output").and_then(|v| v.as_array()) {
+            for item in items {
+                if let Some(item_type) = item.get("type").and_then(|v| v.as_str()) {
+                    if item_type == "message" {
+                        if let Some(content) = item.get("content").and_then(|v| v.as_array()) {
+                            for part in content {
+                                if part.get("type").and_then(|v| v.as_str()) == Some("output_text")
+                                {
+                                    if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                                        output_text = Some(text.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    } else if item_type == "function_call" {
+                        let id = item
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let name = item
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let arguments = item
+                            .get("arguments")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        tool_calls.push(ToolCall {
+                            id,
+                            call_id,
+                            name,
+                            arguments,
+                            tool_type: "function".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if output_text.is_none() {
+            output_text = response_json
+                .get("choices")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.get("message"))
+                .and_then(|v| v.get("content"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+        }
+
+        Ok(ModelResponse {
+            output_text,
+            tool_calls,
+            request_payload: body,
+            raw: response_json,
+        })
+    }
+
+    fn build_request_payload(&self, request: &ModelRequest) -> Result<Value, String> {
+        Ok(self.build_openai_request_body(request))
+    }
+}
+
+impl BasicAuthProvider {
+    fn build_openai_request_body(&self, request: &ModelRequest) -> Value {
+        let system_prompt = request.system_prompt.clone();
+
+        let mut input = Vec::new();
+        if !system_prompt.trim().is_empty() {
+            input.push(message_item_value(
+                MessageRole::System,
+                MessageContent::InputText {
+                    text: system_prompt,
+                },
+            ));
+        }
+        if !request.instruction.trim().is_empty() {
+            input.push(message_item_value(
+                MessageRole::User,
+                MessageContent::InputText {
+                    text: request.instruction.clone(),
+                },
+            ));
+        }
+        if !request.input_items.is_empty() {
+            input.extend(request.input_items.clone());
+        }
+
+        let tools = if request.tools.is_empty() {
+            None
+        } else {
+            Some(
+                request
+                    .tools
+                    .iter()
+                    .cloned()
+                    .map(tool_definition_value)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let tool_choice = if tools.is_some() {
+            request.tool_choice.clone()
+        } else {
+            None
+        };
+        build_request_body(request.model.clone(), input, tools, tool_choice)
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ModelRouter {
     routes: HashMap<String, Arc<dyn ModelProvider>>,

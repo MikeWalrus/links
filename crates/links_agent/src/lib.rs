@@ -9,8 +9,8 @@ pub mod sandbox;
 
 pub use engine::{AgentContext, AgentEngine, AgentError, AgentEvent, AgentRequest, AgentResult};
 pub use provider::{
-    ModelProvider, ModelRequest, ModelResponse, ModelRouter, ModelRouterError, OpenAIProvider,
-    OpenRouterProvider, ToolCall,
+    BasicAuthProvider, ModelProvider, ModelRequest, ModelResponse, ModelRouter, ModelRouterError,
+    OpenAIProvider, OpenRouterProvider, ToolCall,
 };
 pub use schema::{
     schemars_parameters, tool_definition_value, AdditionalProperties, JsonSchema, SchemaType,

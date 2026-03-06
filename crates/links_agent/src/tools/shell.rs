@@ -86,12 +86,20 @@ impl ShellTool {
         landlock_mode: LandlockMode,
     ) -> Result<ShellOutput, ShellError> {
         if command.program.trim().is_empty() {
-            return Err(ShellError::Spawn(
-                "shell command program is empty".to_string(),
-            ));
+            return Ok(ShellOutput {
+                status: 127,
+                stdout: String::new(),
+                stderr: "shell command program is empty".to_string(),
+            });
         }
-        let mut cmd = Command::new(&command.program);
-        cmd.args(&command.args);
+        let (program, extra_args) = if command.args.is_empty() && command.program.contains(' ') {
+            ("bash".to_string(), vec!["-c".to_string(), command.program.clone()])
+        } else {
+            (command.program.clone(), command.args.clone())
+        };
+
+        let mut cmd = Command::new(&program);
+        cmd.args(&extra_args);
         if let Some(cwd) = &command.cwd {
             cmd.current_dir(cwd);
         }
@@ -99,15 +107,18 @@ impl ShellTool {
         for (key, value) in &command.env {
             cmd.env(key, value);
         }
-        let output = cmd
-            .output()
-            .map_err(|e| ShellError::Spawn(format!("failed to run command: {e}")))?;
-
-        Ok(ShellOutput {
-            status: output.status.code().unwrap_or_default(),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        })
+        match cmd.output() {
+            Ok(output) => Ok(ShellOutput {
+                status: output.status.code().unwrap_or_default(),
+                stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+                stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            }),
+            Err(e) => Ok(ShellOutput {
+                status: 127,
+                stdout: String::new(),
+                stderr: format!("failed to run command: {e}"),
+            }),
+        }
     }
 
     pub fn execute_interactive(

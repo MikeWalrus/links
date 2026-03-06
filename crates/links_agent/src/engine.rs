@@ -16,14 +16,12 @@ use std::path::PathBuf;
 enum MessageRole {
     System,
     User,
-    Assistant,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum MessageContent {
     InputText { text: String },
-    OutputText { text: String },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -451,16 +449,7 @@ impl AgentEngine {
         let mut updated_items = context.items();
         updated_items.extend(current_turn_items);
         updated_items.extend(input_items);
-        let mut updated_items = dedupe_items_by_id(updated_items);
-        if !used_result_tool {
-            let content = final_text.clone().ok_or_else(|| {
-                AgentError::Validation("model response missing output text".to_string())
-            })?;
-            updated_items.push(message_item(
-                MessageRole::Assistant,
-                MessageContent::OutputText { text: content },
-            ));
-        }
+        let updated_items = dedupe_items_by_id(updated_items);
         context.replace_items(updated_items);
 
         Ok(AgentResult {
@@ -507,7 +496,7 @@ impl AgentEngine {
                 });
                 let tool_output_item = FunctionCallOutputItem {
                     item_type: "function_call_output",
-                    id: format!("fco_{}", call.id),
+                    id: format!("fco_{}", if call.id.is_empty() { &call.call_id } else { &call.id }),
                     call_id: call.call_id.clone(),
                     output: to_json_text(&payload),
                 };
@@ -533,7 +522,7 @@ impl AgentEngine {
             });
             let tool_output_item = FunctionCallOutputItem {
                 item_type: "function_call_output",
-                id: format!("fco_{}", call.id),
+                id: format!("fco_{}", if call.id.is_empty() { &call.call_id } else { &call.id }),
                 call_id: call.call_id.clone(),
                 output: to_json_text(&payload),
             };
@@ -551,7 +540,7 @@ impl AgentEngine {
 
         let tool_output_item = FunctionCallOutputItem {
             item_type: "function_call_output",
-            id: format!("fco_{}", call.id),
+            id: format!("fco_{}", if call.id.is_empty() { &call.call_id } else { &call.id }),
             call_id: call.call_id.clone(),
             output: output.to_string(),
         };
@@ -637,7 +626,7 @@ impl AgentEngine {
             });
             let tool_output_item = FunctionCallOutputItem {
                 item_type: "function_call_output",
-                id: format!("fco_{}", call.id),
+                id: format!("fco_{}", if call.id.is_empty() { &call.call_id } else { &call.id }),
                 call_id: call.call_id.clone(),
                 output: output_payload.to_string(),
             };

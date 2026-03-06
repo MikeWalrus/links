@@ -23,7 +23,8 @@ use serde_json::Value;
 #[cfg(feature = "server")]
 use links_agent::{
     shell_tool_definition, AgentContext, AgentEngine, AgentRequest as CoreAgentRequest,
-    LandlockMode, OpenAIProvider, OpenRouterProvider, ShellCommand, ShellTool, ToolDefinition,
+    BasicAuthProvider, LandlockMode, OpenAIProvider, OpenRouterProvider, ShellCommand, ShellTool,
+    ToolDefinition,
 };
 #[cfg(feature = "server")]
 use links_agent::{ModelRouter, TaskDefinition, TaskInput};
@@ -283,6 +284,16 @@ pub async fn start_agent_task(
             let provider = OpenAIProvider::from_env_with_base(agent_cfg.openai_api_base.as_deref())
                 .map_err(|e| ServerFnError::new(format!("provider init failed: {e}")))?;
             router.register("openai", std::sync::Arc::new(provider));
+        } else if provider_name == "basic_auth" {
+            let endpoint = agent_cfg.openai_api_base.as_deref().ok_or_else(|| {
+                ServerFnError::new("basic_auth provider requires openai_api_base to be set")
+            })?;
+            let provider = BasicAuthProvider::from_env(
+                agent_cfg.basic_auth_username.as_deref(),
+                endpoint,
+            )
+            .map_err(|e| ServerFnError::new(format!("provider init failed: {e}")))?;
+            router.register("basic_auth", std::sync::Arc::new(provider));
         } else {
             let provider = OpenRouterProvider::from_env()
                 .map_err(|e| ServerFnError::new(format!("provider init failed: {e}")))?;
