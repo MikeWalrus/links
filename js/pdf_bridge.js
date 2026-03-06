@@ -14,6 +14,8 @@ const agentHighlightState = new Map(); // page -> tokenIndexes[]
 const charHighlightState = new Map(); // page -> [{start,end}]
 const agentCharHighlightState = new Map(); // page -> [{start,end}]
 const charBoxesByPage = new Map(); // page -> [{start,end,x,y,width,height}]
+const linkHighlightStateByPage = new Map(); // page -> [{token_indexes, color, link_id}] (legacy)
+const linkPdfCharState = []; // [{line_start, col_start, line_end, col_end, display_text, color, link_id}]
 let activeRenderToken = 0;
 const artifactState = {
   docId: "doc",
@@ -156,6 +158,13 @@ function median(values) {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
+}
+
+function colorWithAlpha(hex, alpha) {
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  return `rgba(${r},${g},${b},${alpha})`;
 }
 
 function detectColumns(rawTokens) {
@@ -555,51 +564,156 @@ function renderCharHighlights(page, ranges, className) {
   }
 }
 
-export function resolveAgentSelectionToHighlights(lineStart, colStart, lineEnd, colEnd, selectedText) {
+// Converts (line, col, display_text) to {start, end} char offsets in artifactState.text.
+// Refines the range using text search (normalized, whitespace-tolerant) when possible.
+function resolveSelectionToCharRange(lineStart, colStart, lineEnd, colEnd, selectedText) {
   let startOffset = lineColToOffset(artifactState.text, lineStart, colStart);
   let endOffset = lineColToOffset(artifactState.text, lineEnd, colEnd);
-  if (endOffset < startOffset) {
-    const tmp = startOffset;
-    startOffset = endOffset;
-    endOffset = tmp;
+  if (endOffset < startOffset) { const tmp = startOffset; startOffset = endOffset; endOffset = tmp; }
+  if (endOffset === startOffset) { endOffset = Math.min(artifactState.text.length, startOffset + 1); }
+
+  if (selectedText && selectedText.trim()) {
+    const searchWindow = 2200;
+    const localStart = Math.max(0, startOffset - searchWindow);
+    const localEnd = Math.min(artifactState.text.length, endOffset + searchWindow);
+    const haystack = artifactState.text.slice(localStart, localEnd);
+    const needle = selectedText.trim();
+
+    function normChars(s) {
+      return s
+        .replace(/[\u2010-\u2015\u2212\u00ad\uff0d]/g, '-')
+        .replace(/[\u2018\u2019\u02bc]/g, "'")
+        .replace(/[\u201c\u201d\u00ab\u00bb]/g, '"')
+        .replace(/\u00a0/g, ' ')
+        .replace(/[\r\f\v]/g, '\n');
+    }
+
+    const normNeedle = normChars(needle);
+    const normHaystack = normChars(haystack);
+    let bestPos = -1;
+    let bestMatchLen = needle.length;
+    let bestDistance = Number.POSITIVE_INFINITY;
+
+    function tryMatch(h, n, matchLen) {
+      let from = 0;
+      while (from <= h.length) {
+        const pos = h.indexOf(n, from);
+        if (pos < 0) break;
+        const distance = Math.abs((localStart + pos) - startOffset);
+        if (distance < bestDistance) { bestDistance = distance; bestPos = pos; bestMatchLen = matchLen; }
+        from = pos + 1;
+      }
+    }
+
+    tryMatch(haystack, needle, needle.length);
+    tryMatch(normHaystack, normNeedle, normNeedle.length);
+    if (bestPos < 0) {
+      try {
+        const escaped = normNeedle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[ \n]+/g, '\\s+');
+        const re = new RegExp(escaped, 'g');
+        let m;
+        while ((m = re.exec(normHaystack)) !== null) {
+          const distance = Math.abs((localStart + m.index) - startOffset);
+          if (distance < bestDistance) { bestDistance = distance; bestPos = m.index; bestMatchLen = m[0].length; }
+        }
+      } catch (_) {}
+    }
+
+    if (bestPos >= 0) { startOffset = localStart + bestPos; endOffset = localStart + bestPos + bestMatchLen; }
   }
-  if (endOffset === startOffset) {
-    endOffset = Math.min(artifactState.text.length, startOffset + 1);
-  }
-  const charRanges = resolveCharRangesByOffsets(startOffset, endOffset);
+
+  return { start: startOffset, end: endOffset };
+}
+
+export function resolveAgentSelectionToHighlights(lineStart, colStart, lineEnd, colEnd, selectedText) {
+  const { start, end } = resolveSelectionToCharRange(lineStart, colStart, lineEnd, colEnd, selectedText);
+  const charRanges = resolveCharRangesByOffsets(start, end);
   agentCharHighlightState.clear();
   for (const range of charRanges) {
     agentCharHighlightState.set(range.page, [{ start: range.start, end: range.end }]);
   }
-  let spans = resolveByOffsets(startOffset, endOffset);
+  return resolveByOffsets(start, end);
+}
 
-  if (selectedText && selectedText.trim()) {
-    const window = 2200;
-    const localStart = Math.max(0, startOffset - window);
-    const localEnd = Math.min(artifactState.text.length, endOffset + window);
-    const haystack = artifactState.text.slice(localStart, localEnd);
-    const needle = selectedText.trim();
+function ensureLinkCharLayer(page) {
+  const root = document.querySelector(`#pdf-root .pdf-page:nth-child(${page})`);
+  if (!root) return null;
+  let layer = root.querySelector(".linkCharLayer");
+  if (!layer) {
+    layer = document.createElement("div");
+    layer.className = "linkCharLayer";
+    root.appendChild(layer);
+  }
+  return layer;
+}
 
-    let bestPos = -1;
-    let bestDistance = Number.POSITIVE_INFINITY;
-    let searchFrom = 0;
-    while (searchFrom <= haystack.length) {
-      const pos = haystack.indexOf(needle, searchFrom);
-      if (pos < 0) break;
-      const distance = Math.abs((localStart + pos) - startOffset);
-      if (distance < bestDistance) {
-        bestDistance = distance;
-        bestPos = pos;
-      }
-      searchFrom = pos + 1;
-    }
+function applyLinkPdfCharHighlightsToPage(page, precomputed) {
+  const layer = ensureLinkCharLayer(page);
+  if (!layer) return;
+  layer.innerHTML = "";
+  const boxes = charBoxesByPage.get(page) || [];
 
-    if (bestPos >= 0) {
-      spans = resolveByOffsets(localStart + bestPos, localStart + bestPos + needle.length);
-    }
+  // Collect per-link ranges for this page
+  const linkRanges = precomputed
+    .map(h => ({ link_id: h.link_id, range: h.charRanges.find(r => r.page === page) }))
+    .filter(x => x.range);
+  if (linkRanges.length === 0) return;
+
+  // Render visual highlights as union across all links — one div per char, neutral color,
+  // so stacking multiple links on the same anchor doesn't saturate to solid.
+  const allRanges = linkRanges.map(x => x.range);
+  for (const box of boxes) {
+    if (!allRanges.some(r => box.end > r.start && box.start < r.end)) continue;
+    const el = document.createElement("div");
+    el.className = "link-char-highlight";
+    el.style.left = `${box.x}px`;
+    el.style.top = `${box.y}px`;
+    el.style.width = `${Math.max(1, box.width)}px`;
+    el.style.height = `${Math.max(1, box.height)}px`;
+    layer.appendChild(el);
   }
 
-  return spans;
+  // Add per-link invisible anchors for spline endpoint positioning
+  for (const { link_id, range } of linkRanges) {
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    let hasBoxes = false;
+    for (const box of boxes) {
+      if (box.end <= range.start || box.start >= range.end) continue;
+      minX = Math.min(minX, box.x);
+      minY = Math.min(minY, box.y);
+      maxX = Math.max(maxX, box.x + Math.max(1, box.width));
+      maxY = Math.max(maxY, box.y + Math.max(1, box.height));
+      hasBoxes = true;
+    }
+    if (hasBoxes) {
+      const anchor = document.createElement("div");
+      anchor.className = "link-char-anchor";
+      anchor.dataset.linkId = String(link_id);
+      anchor.style.left = `${minX}px`;
+      anchor.style.top = `${minY}px`;
+      anchor.style.width = `${maxX - minX}px`;
+      anchor.style.height = `${maxY - minY}px`;
+      layer.appendChild(anchor);
+    }
+  }
+}
+
+function applyLinkPdfCharHighlightsAllPages() {
+  const resolved = linkPdfCharState.map(h => {
+    const offsets = resolveSelectionToCharRange(h.line_start, h.col_start, h.line_end, h.col_end, h.display_text);
+    const charRanges = resolveCharRangesByOffsets(offsets.start, offsets.end);
+    return { link_id: h.link_id, color: h.color, charRanges };
+  });
+  for (const page of charBoxesByPage.keys()) {
+    applyLinkPdfCharHighlightsToPage(page, resolved);
+  }
+}
+
+export function setLinkPdfCharHighlights(highlightsJson) {
+  const highlights = JSON.parse(highlightsJson);
+  linkPdfCharState.length = 0;
+  for (const h of highlights) linkPdfCharState.push(h);
+  applyLinkPdfCharHighlightsAllPages();
 }
 
 export function createPdfObjectUrl(bytes) {
@@ -647,6 +761,10 @@ function reapplyHighlights() {
   }
   for (const [page, tokenIndexes] of agentHighlightState.entries()) {
     setAgentHighlightedTokenIndexes(page, tokenIndexes);
+  }
+  applyLinkPdfCharHighlightsAllPages();
+  for (const [page] of linkHighlightStateByPage.entries()) {
+    applyLinkHighlightsToPage(page);
   }
 }
 
@@ -846,6 +964,229 @@ export function setAgentHighlightedTokenIndexes(page, tokenIndexes) {
       el.classList.add("agent-highlighted");
     } else {
       el.classList.remove("agent-highlighted");
+    }
+  });
+}
+
+export function setLinkTokenHighlights(page, highlightsJson) {
+  const highlights = JSON.parse(highlightsJson);
+  linkHighlightStateByPage.set(Number(page), highlights);
+  applyLinkHighlightsToPage(Number(page));
+}
+
+export function clearLinkHighlights() {
+  linkPdfCharState.length = 0;
+  document.querySelectorAll('#pdf-root .linkCharLayer').forEach(el => { el.innerHTML = ""; });
+  linkHighlightStateByPage.clear();
+  document.querySelectorAll('#pdf-root .text-span.link-highlighted').forEach(el => {
+    el.classList.remove('link-highlighted');
+    el.style.removeProperty('--link-bg');
+    delete el.dataset.linkIds;
+  });
+}
+
+function applyLinkHighlightsToPage(page) {
+  const root = document.querySelector(`#pdf-root .pdf-page:nth-child(${page}) .textLayer`);
+  if (!root) return;
+  root.querySelectorAll('.text-span').forEach(el => {
+    el.classList.remove('link-highlighted');
+    el.style.removeProperty('--link-bg');
+    delete el.dataset.linkIds;
+  });
+  const highlights = linkHighlightStateByPage.get(page) || [];
+  for (const h of highlights) {
+    const wanted = new Set(h.token_indexes);
+    root.querySelectorAll('.text-span').forEach(el => {
+      if (wanted.has(Number(el.dataset.tokenIndex))) {
+        el.classList.add('link-highlighted');
+        el.style.setProperty('--link-bg', colorWithAlpha(h.color, 0.45));
+        const existing = el.dataset.linkIds ? JSON.parse(el.dataset.linkIds) : [];
+        if (!existing.includes(h.link_id)) existing.push(h.link_id);
+        el.dataset.linkIds = JSON.stringify(existing);
+      }
+    });
+  }
+}
+
+export function applyCodeLinkHighlights(highlightsJson) {
+  clearCodeLinkHighlightsInternal();
+  const highlights = JSON.parse(highlightsJson);
+  const codeEl = document.getElementById('source-code-block');
+  if (!codeEl) return;
+  const pre = codeEl.parentElement;
+  if (!pre) return;
+  if (getComputedStyle(pre).position === 'static') {
+    pre.style.position = 'relative';
+  }
+  const lineHeight = parseFloat(getComputedStyle(codeEl).lineHeight) || 17.4;
+  const paddingTop = parseFloat(getComputedStyle(codeEl).paddingTop) || 0;
+  for (const h of highlights) {
+    const overlay = document.createElement('div');
+    overlay.className = 'code-link-highlight';
+    overlay.dataset.linkId = String(h.link_id);
+    overlay.style.backgroundColor = colorWithAlpha(h.color, 0.18);
+    overlay.style.borderLeft = `3px solid ${h.color}`;
+    overlay.style.top = `${paddingTop + (h.line_start - 1) * lineHeight}px`;
+    overlay.style.height = `${(h.line_end - h.line_start + 1) * lineHeight}px`;
+    pre.appendChild(overlay);
+  }
+}
+
+function clearCodeLinkHighlightsInternal() {
+  document.querySelectorAll('.code-link-highlight').forEach(el => el.remove());
+}
+
+export function clearCodeLinkHighlights() {
+  clearCodeLinkHighlightsInternal();
+}
+
+export function getLinkAnchorRects() {
+  const workspace = document.getElementById('workspace');
+  if (!workspace) return '[]';
+  const workRect = workspace.getBoundingClientRect();
+  const byLink = new Map();
+
+  document.querySelectorAll('#pdf-root .link-char-anchor').forEach(el => {
+    const linkId = Number(el.dataset.linkId);
+    if (!linkId) return;
+    const r = el.getBoundingClientRect();
+    if (!byLink.has(linkId)) byLink.set(linkId, { pdf: [], code: null });
+    byLink.get(linkId).pdf.push({
+      x: r.left - workRect.left, y: r.top - workRect.top,
+      right: r.right - workRect.left, bottom: r.bottom - workRect.top,
+    });
+  });
+
+  document.querySelectorAll('.code-link-highlight').forEach(el => {
+    const linkId = Number(el.dataset.linkId);
+    const r = el.getBoundingClientRect();
+    if (!byLink.has(linkId)) byLink.set(linkId, { pdf: [], code: null });
+    byLink.get(linkId).code = {
+      x: r.left - workRect.left, y: r.top - workRect.top,
+      right: r.right - workRect.left, bottom: r.bottom - workRect.top,
+    };
+  });
+
+  document.querySelectorAll('.file-entry[data-link-ids]').forEach(el => {
+    let ids;
+    try { ids = JSON.parse(el.dataset.linkIds); } catch { return; }
+    if (!ids.length) return;
+    const r = el.getBoundingClientRect();
+    const filename = el.dataset.relPath || el.childNodes[0]?.textContent?.trim() || '';
+    for (const linkId of ids) {
+      if (!byLink.has(linkId)) byLink.set(linkId, { pdf: [], code: null });
+      const entry = byLink.get(linkId);
+      if (!entry.code) {
+        entry.code = {
+          x: r.left - workRect.left, y: r.top - workRect.top,
+          right: r.right - workRect.left, bottom: r.bottom - workRect.top,
+        };
+        entry.isTree = true;
+        entry.filename = filename;
+      }
+    }
+  });
+
+  const codePanel = document.getElementById('code-view');
+  const codePanelRect = codePanel ? codePanel.getBoundingClientRect() : null;
+  const panelTop = codePanelRect ? codePanelRect.top - workRect.top : 0;
+  const panelBottom = codePanelRect ? codePanelRect.bottom - workRect.top : workRect.height;
+
+  const workH = workRect.height;
+  const out = [];
+  for (const [linkId, entry] of byLink.entries()) {
+    if (entry.pdf.length === 0 || !entry.code) continue;
+    const visiblePdf = entry.pdf.filter(r => r.bottom > 0 && r.y < workH);
+    if (visiblePdf.length === 0) continue;
+    const pdfMinY = Math.min(...visiblePdf.map(r => r.y));
+    const pdfMaxY = Math.max(...visiblePdf.map(r => r.bottom));
+    const pdfX = Math.max(...visiblePdf.map(r => r.right));
+    const pdfY = (pdfMinY + pdfMaxY) / 2;
+    const cr = entry.code;
+    let codeY = (cr.y + cr.bottom) / 2;
+    const codeX = entry.isTree ? cr.x : cr.x;
+    if (!entry.isTree && codePanelRect) {
+      codeY = Math.max(panelTop + 4, Math.min(panelBottom - 4, codeY));
+    }
+    const codeVisible = codeY > panelTop && codeY < panelBottom;
+    out.push({ link_id: linkId, pdf_x: pdfX, pdf_y: pdfY, code_x: codeX, code_y: codeY, pdf_visible: true, code_visible: codeVisible, is_tree: entry.isTree || false, filename: entry.filename || '' });
+  }
+  return JSON.stringify(out);
+}
+
+export function setupSplineTooltip(overlayId, tooltipId) {
+  const overlay = document.getElementById(overlayId);
+  const tooltip = document.getElementById(tooltipId);
+  if (!overlay || !tooltip) return;
+
+  let activeGroup = null;
+
+  function highlightGroup(g, on) {
+    if (!g) return;
+    const visPath = g.querySelector('path');
+    if (!visPath) return;
+    if (on) {
+      visPath.dataset.baseW = visPath.getAttribute('stroke-width');
+      visPath.dataset.baseOp = visPath.getAttribute('opacity') || '0.75';
+      visPath.setAttribute('stroke-width', String(parseFloat(visPath.dataset.baseW) * 2));
+      visPath.setAttribute('opacity', '1');
+    } else {
+      if (visPath.dataset.baseW) visPath.setAttribute('stroke-width', visPath.dataset.baseW);
+      if (visPath.dataset.baseOp) visPath.setAttribute('opacity', visPath.dataset.baseOp);
+    }
+  }
+
+  overlay.addEventListener('mouseover', (e) => {
+    const g = e.target.closest?.('g[data-links-json]');
+    if (g === activeGroup) return;
+    highlightGroup(activeGroup, false);
+    activeGroup = g;
+    if (!g) { tooltip.style.display = 'none'; return; }
+    highlightGroup(g, true);
+
+    const isTree = g.dataset.isTree === 'true';
+    const filename = g.dataset.filename || '';
+    let links;
+    try { links = JSON.parse(g.dataset.linksJson || '[]'); } catch { links = []; }
+
+    let html = '';
+    if (isTree) {
+      const name = filename.split('/').pop() || filename;
+      html += `<p class="tt-filename">${name} — ${links.length} link${links.length !== 1 ? 's' : ''}</p>`;
+      for (const l of links) {
+        const cls = l.matches ? 'tt-yes' : 'tt-no';
+        const sym = l.matches ? '✓' : '✗';
+        html += `<p><span class="tt-match ${cls}">${sym}</span>${l.note ? ' ' + l.note : ''}</p>`;
+      }
+    } else {
+      const l = links[0] || {};
+      const cls = l.matches ? 'tt-yes' : 'tt-no';
+      html += `<span class="tt-match ${cls}">${l.matches ? '✓ matches' : '✗ no match'}</span>`;
+      if (l.note) html += `<p>${l.note}</p>`;
+    }
+    tooltip.innerHTML = html;
+    tooltip.style.display = 'block';
+  });
+
+  overlay.addEventListener('mousemove', (e) => {
+    if (!activeGroup) return;
+    const overlayRect = overlay.getBoundingClientRect();
+    let x = e.clientX - overlayRect.left + 14;
+    let y = e.clientY - overlayRect.top + 14;
+    const tw = tooltip.offsetWidth || 220;
+    const th = tooltip.offsetHeight || 60;
+    if (x + tw > overlayRect.width - 8) x = e.clientX - overlayRect.left - tw - 8;
+    if (y + th > overlayRect.height - 8) y = e.clientY - overlayRect.top - th - 8;
+    tooltip.style.left = x + 'px';
+    tooltip.style.top = y + 'px';
+  });
+
+  overlay.addEventListener('mouseout', (e) => {
+    const to = e.relatedTarget?.closest?.('g[data-links-json]');
+    if (to !== activeGroup) {
+      highlightGroup(activeGroup, false);
+      activeGroup = null;
+      tooltip.style.display = 'none';
     }
   });
 }

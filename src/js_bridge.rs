@@ -47,4 +47,22 @@ extern "C" {
 
     #[wasm_bindgen(js_name = createPdfObjectUrl)]
     pub fn js_create_pdf_object_url(bytes: js_sys::Uint8Array) -> String;
+
+    #[wasm_bindgen(catch, js_name = setLinkPdfCharHighlights)]
+    pub fn js_set_link_pdf_char_highlights(highlights_json: String) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_name = clearLinkHighlights)]
+    pub fn js_clear_link_highlights();
+
+    #[wasm_bindgen(catch, js_name = applyCodeLinkHighlights)]
+    pub fn js_apply_code_link_highlights(highlights_json: String) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_name = clearCodeLinkHighlights)]
+    pub fn js_clear_code_link_highlights();
+
+    #[wasm_bindgen(js_name = getLinkAnchorRects)]
+    pub fn js_get_link_anchor_rects() -> String;
+
+    #[wasm_bindgen(js_name = setupSplineTooltip)]
+    pub fn js_setup_spline_tooltip(overlay_id: String, tooltip_id: String);
 }

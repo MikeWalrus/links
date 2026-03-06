@@ -45,6 +45,7 @@ pub const APP_CSS: &str = r#"
       "prompt prompt";
     gap: 1rem;
     align-items: stretch;
+    position: relative;
   }
   .panel {
     background: #fff;
@@ -248,6 +249,23 @@ pub const APP_CSS: &str = r#"
   }
   .char-highlight.agent-char-highlight {
     background: rgba(93, 224, 255, 0.45);
+  }
+  .linkCharLayer {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    pointer-events: none;
+  }
+  .link-char-highlight {
+    position: absolute;
+    background: rgba(96, 165, 250, 0.35);
+  }
+  .link-char-anchor {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
   }
   .debug-section-title {
     font-size: 12px;
@@ -675,4 +693,60 @@ pub const APP_CSS: &str = r#"
     white-space: nowrap;
     pointer-events: none;
   }
+  .text-span.link-highlighted {
+    background: var(--link-bg, rgba(100,200,100,0.4));
+    color: transparent;
+  }
+  .code-link-highlight {
+    position: absolute;
+    left: 0;
+    right: 0;
+    pointer-events: none;
+    z-index: 1;
+  }
+  .link-dots {
+    display: inline-flex;
+    gap: 2px;
+    margin-left: 4px;
+    vertical-align: middle;
+    flex-shrink: 0;
+  }
+  .link-dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .spline-overlay {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    overflow: visible;
+    z-index: 20;
+  }
+  .link-tooltip {
+    display: none;
+    position: absolute;
+    z-index: 50;
+    background: #1e293b;
+    color: #f1f5f9;
+    border-radius: 6px;
+    padding: 7px 10px;
+    font-size: 12px;
+    line-height: 1.5;
+    max-width: 280px;
+    pointer-events: none;
+    box-shadow: 0 2px 10px rgba(0,0,0,0.35);
+  }
+  .link-tooltip p {
+    margin: 4px 0 0;
+    opacity: 0.88;
+  }
+  .tt-filename { font-weight: 600; margin: 0 0 4px; color: #cbd5e1; }
+  .tt-match { font-weight: 600; }
+  .tt-yes { color: #4ade80; }
+  .tt-no { color: #f87171; }
 "#;

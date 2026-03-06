@@ -13,10 +13,14 @@ use web_sys::{CloseEvent, Event, MessageEvent, WebSocket};
 use crate::agent_chat::{event_to_chat_items, take_next_id};
 use crate::code_tree::{all_dir_paths_from_files, build_code_tree_entries};
 use crate::js_bridge::{
-    js_create_pdf_object_url, js_get_results_payload, js_get_selection_line_columns,
-    js_render_highlighted_code, js_render_pdf, js_resolve_agent_selection_to_highlights,
-    js_set_agent_highlighted_token_indexes, js_set_debug_mode, js_set_highlighted_token_indexes,
+    js_apply_code_link_highlights, js_clear_code_link_highlights, js_clear_link_highlights,
+    js_create_pdf_object_url, js_get_link_anchor_rects, js_get_results_payload,
+    js_get_selection_line_columns, js_render_highlighted_code, js_render_pdf,
+    js_resolve_agent_selection_to_highlights, js_set_agent_highlighted_token_indexes,
+    js_set_debug_mode, js_set_highlighted_token_indexes, js_set_link_pdf_char_highlights,
+    js_setup_spline_tooltip,
 };
+use crate::paper_code_links::{load_links, save_link};
 use crate::server::{
     load_code_file, load_documentation_file, load_links_workspace, load_paper_bytes_for_path,
     start_agent_task, write_results_files,
@@ -28,10 +32,38 @@ use crate::text::{
 };
 use crate::types::{
     AgentChatItem, AgentEventsResponse, AgentHighlightSpan, AgentLogEntry, AgentRequest,
-    AgentRequestStatus, AgentServerRequest, ClickPayload, LinkDiscoveryOutput,
+    AgentRequestStatus, AgentServerRequest, Anchor, ClickPayload, Link, LinkDiscoveryOutput,
     PageSentenceModel, SelectionLineColumns, SentenceExtractionOutput,
 };
 use crate::util::{js_error_message, language_for_path, now_ms, short_path_label};
+
+#[derive(Clone, Debug, serde::Deserialize)]
+struct LinkAnchorRect {
+    link_id: u64,
+    pdf_x: f64,
+    pdf_y: f64,
+    code_x: f64,
+    code_y: f64,
+    pdf_visible: bool,
+    code_visible: bool,
+    #[serde(default)]
+    is_tree: bool,
+    #[serde(default)]
+    filename: String,
+}
+
+#[derive(Clone, Debug)]
+struct SplinePath {
+    pdf_x: f64,
+    pdf_y: f64,
+    code_x: f64,
+    code_y: f64,
+    color: String,
+    is_tree: bool,
+    filename: String,
+    // (matches, note) for each link represented by this spline
+    links_info: Vec<(bool, String)>,
+}
 
 #[derive(Clone, Debug)]
 struct QueuedAgentTask {
@@ -57,6 +89,82 @@ struct AgentNetworkRequestPayload {
     col_start: usize,
     line_end: usize,
     col_end: usize,
+}
+
+const LINK_COLORS: &[&str] = &[
+    "#f97316", "#8b5cf6", "#06b6d4", "#10b981", "#f59e0b", "#ec4899", "#3b82f6", "#84cc16",
+];
+
+fn link_color(id: u64) -> &'static str {
+    LINK_COLORS[(id as usize) % LINK_COLORS.len()]
+}
+
+fn bezier_d(x1: f64, y1: f64, x2: f64, y2: f64) -> String {
+    let cx = (x1 + x2) / 2.0;
+    format!("M {x1:.1} {y1:.1} C {cx:.1} {y1:.1} {cx:.1} {y2:.1} {x2:.1} {y2:.1}")
+}
+
+fn build_spline_paths(rects: &[LinkAnchorRect], links: &[crate::types::Link]) -> Vec<SplinePath> {
+    let mut result = Vec::new();
+
+    // Non-tree: one spline per link
+    for r in rects.iter().filter(|r| !r.is_tree && r.pdf_visible) {
+        if let Some(link) = links.iter().find(|l| l.id == r.link_id) {
+            result.push(SplinePath {
+                pdf_x: r.pdf_x,
+                pdf_y: r.pdf_y,
+                code_x: r.code_x,
+                code_y: r.code_y,
+                color: link_color(link.id).to_string(),
+                is_tree: false,
+                filename: String::new(),
+                links_info: vec![(link.matches, link.note.clone())],
+            });
+        }
+    }
+
+    // Tree: group by code position → one spline per file
+    let tree_rects: Vec<&LinkAnchorRect> = rects
+        .iter()
+        .filter(|r| r.is_tree && r.pdf_visible)
+        .collect();
+
+    let mut seen: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    for r in &tree_rects {
+        let key = (r.code_x.to_bits(), r.code_y.to_bits());
+        if !seen.insert(key) {
+            continue;
+        }
+        let group: Vec<&&LinkAnchorRect> = tree_rects
+            .iter()
+            .filter(|r2| {
+                r2.code_x.to_bits() == r.code_x.to_bits()
+                    && r2.code_y.to_bits() == r.code_y.to_bits()
+            })
+            .collect();
+        let links_info: Vec<(bool, String)> = group
+            .iter()
+            .filter_map(|gr| links.iter().find(|l| l.id == gr.link_id))
+            .map(|l| (l.matches, l.note.clone()))
+            .collect();
+        let color = group
+            .first()
+            .and_then(|gr| links.iter().find(|l| l.id == gr.link_id))
+            .map(|l| link_color(l.id).to_string())
+            .unwrap_or_else(|| "#94a3b8".to_string());
+        result.push(SplinePath {
+            pdf_x: r.pdf_x,
+            pdf_y: r.pdf_y,
+            code_x: r.code_x,
+            code_y: r.code_y,
+            color,
+            is_tree: true,
+            filename: r.filename.clone(),
+            links_info,
+        });
+    }
+
+    result
 }
 
 #[component]
@@ -97,8 +205,12 @@ pub fn App() -> Element {
     let last_rendered_pdf_url = use_signal(String::new);
     let active_pdf_render_job = use_signal(|| 0_u64);
     let results_status = use_signal(String::new);
+    let mut links = use_signal(Vec::<Link>::new);
     let on_click_callback = use_signal(|| None::<Closure<dyn FnMut(wasm_bindgen::JsValue)>>);
     let websocket_handle = use_signal(|| None::<WebSocket>);
+    let mut pdf_render_epoch = use_signal(|| 0_u64);
+    let link_spline_paths = use_signal(Vec::<SplinePath>::new);
+    let scroll_listener_handle = use_signal(|| None::<Closure<dyn FnMut()>>);
 
     {
         let source_code = source_code;
@@ -119,6 +231,16 @@ pub fn App() -> Element {
                     let msg = js_error_message(&err);
                     status.set(format!("renderHighlightedCode failed: {msg}"));
                     web_sys::console::error_2(&"renderHighlightedCode failed".into(), &err);
+                }
+            });
+        });
+    }
+
+    {
+        use_effect(move || {
+            spawn_local(async move {
+                if let Ok(resp) = load_links().await {
+                    links.set(resp.links);
                 }
             });
         });
@@ -439,22 +561,21 @@ pub fn App() -> Element {
                                     if let Ok(out) = serde_json::from_str::<SentenceExtractionOutput>(
                                         output_text,
                                     ) {
-                                        resolved_spans =
-                                            js_resolve_agent_selection_to_highlights(
-                                                out.line_start,
-                                                out.col_start,
-                                                out.line_end,
-                                                out.col_end,
-                                                out.display_sentence.clone(),
-                                            )
-                                            .ok()
-                                            .and_then(|v| {
-                                                serde_wasm_bindgen::from_value::<
+                                        resolved_spans = js_resolve_agent_selection_to_highlights(
+                                            out.line_start,
+                                            out.col_start,
+                                            out.line_end,
+                                            out.col_end,
+                                            out.display_sentence.clone(),
+                                        )
+                                        .ok()
+                                        .and_then(|v| {
+                                            serde_wasm_bindgen::from_value::<
                                                     Vec<AgentHighlightSpan>,
                                                 >(v)
                                                 .ok()
-                                            })
-                                            .unwrap_or_default();
+                                        })
+                                        .unwrap_or_default();
                                         for span in &resolved_spans {
                                             let js_indexes =
                                                 serde_wasm_bindgen::to_value(&span.token_indexes)
@@ -475,14 +596,18 @@ pub fn App() -> Element {
                                     if let Ok(out) =
                                         serde_json::from_str::<LinkDiscoveryOutput>(output_text)
                                     {
-                                        links_count = out.links.len();
-                                        resolved_spans =
-                                            js_resolve_agent_selection_to_highlights(
-                                                out.sentence.line_start,
-                                                out.sentence.col_start,
-                                                out.sentence.line_end,
-                                                out.sentence.col_end,
-                                                out.sentence.display_sentence.clone(),
+                                        links_count =
+                                            out.groups.iter().map(|g| g.links.len()).sum();
+                                        for group in &out.groups {
+                                            if group.origin.kind != "Paper" {
+                                                continue;
+                                            }
+                                            let spans = js_resolve_agent_selection_to_highlights(
+                                                group.origin.line_start.max(0) as usize,
+                                                group.origin.col_start.max(0) as usize,
+                                                group.origin.line_end.max(0) as usize,
+                                                group.origin.col_end.max(0) as usize,
+                                                group.origin.display_text.clone(),
                                             )
                                             .ok()
                                             .and_then(|v| {
@@ -492,20 +617,33 @@ pub fn App() -> Element {
                                                 .ok()
                                             })
                                             .unwrap_or_default();
-                                        for span in &resolved_spans {
-                                            let js_indexes =
-                                                serde_wasm_bindgen::to_value(&span.token_indexes)
-                                                    .unwrap_or(wasm_bindgen::JsValue::NULL);
-                                            js_set_agent_highlighted_token_indexes(
-                                                span.page, js_indexes,
-                                            );
-                                            let empty_indexes =
-                                                serde_wasm_bindgen::to_value(&Vec::<usize>::new())
-                                                    .unwrap_or(wasm_bindgen::JsValue::NULL);
-                                            js_set_highlighted_token_indexes(
-                                                span.page,
-                                                empty_indexes,
-                                            );
+                                            for span in &spans {
+                                                let js_indexes = serde_wasm_bindgen::to_value(
+                                                    &span.token_indexes,
+                                                )
+                                                .unwrap_or(wasm_bindgen::JsValue::NULL);
+                                                js_set_agent_highlighted_token_indexes(
+                                                    span.page, js_indexes,
+                                                );
+                                                let empty_indexes = serde_wasm_bindgen::to_value(
+                                                    &Vec::<usize>::new(),
+                                                )
+                                                .unwrap_or(wasm_bindgen::JsValue::NULL);
+                                                js_set_highlighted_token_indexes(
+                                                    span.page,
+                                                    empty_indexes,
+                                                );
+                                            }
+                                            resolved_spans.extend(spans);
+                                        }
+                                        if links_count > 0 {
+                                            spawn_local(async move {
+                                                if let Ok(_) = save_link(out).await {
+                                                    if let Ok(resp) = load_links().await {
+                                                        links.set(resp.links);
+                                                    }
+                                                }
+                                            });
                                         }
                                     }
                                 }
@@ -708,8 +846,14 @@ pub fn App() -> Element {
                             (1, 1, 1, 1)
                         };
                     let req_task = selected_task.read().clone();
-                    let instruction =
-                        build_selection_instruction(&req_task, selection_coords.as_ref(), &sentence_text);
+                    let origin_ref = format!("Page: {}", payload.page);
+                    let instruction = build_selection_instruction(
+                        &req_task,
+                        "Paper",
+                        &origin_ref,
+                        selection_coords.as_ref(),
+                        &sentence_text,
+                    );
                     selection_instruction.set(instruction.clone());
 
                     let req_id = *next_agent_request_id.read();
@@ -840,6 +984,8 @@ pub fn App() -> Element {
                         if *active_pdf_render_job_for_task.read() == job_id {
                             status_for_task
                                 .set("Paper loaded. Click text to discover links.".to_string());
+                            let next_epoch = pdf_render_epoch.read().wrapping_add(1);
+                            pdf_render_epoch.set(next_epoch);
                         }
                     }
                     Err(err) => {
@@ -854,6 +1000,112 @@ pub fn App() -> Element {
         });
     }
 
+    {
+        let links = links;
+        let selected_code_file = selected_code_file;
+        let pdf_render_epoch = pdf_render_epoch;
+        let mut link_spline_paths = link_spline_paths;
+        use_effect(move || {
+            let links_snap = links.read().clone();
+            let code_file = selected_code_file.read().clone();
+            let _epoch = *pdf_render_epoch.read();
+
+            js_clear_link_highlights();
+            js_clear_code_link_highlights();
+
+            // PDF highlights: pass line/col/text per link to JS for char-based rendering
+            let pdf_highlights: Vec<serde_json::Value> = links_snap
+                .iter()
+                .flat_map(|link| {
+                    let color = link_color(link.id);
+                    let id = link.id;
+                    [&link.a, &link.b].into_iter().filter_map(move |anchor| {
+                        if let Anchor::Paper(a) = anchor {
+                            Some(serde_json::json!({
+                                "line_start": a.plaintext_line_start,
+                                "col_start": a.plaintext_col_start,
+                                "line_end": a.plaintext_line_end,
+                                "col_end": a.plaintext_col_end,
+                                "display_text": a.display_text,
+                                "color": color,
+                                "link_id": id,
+                            }))
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect();
+            if let Ok(json) = serde_json::to_string(&pdf_highlights) {
+                let _ = js_set_link_pdf_char_highlights(json);
+            }
+
+            // Code highlights for current file
+            let code_highlights: Vec<serde_json::Value> = links_snap
+                .iter()
+                .flat_map(|l| {
+                    let color = link_color(l.id);
+                    let id = l.id;
+                    let code_file_clone = code_file.clone();
+                    [&l.a, &l.b].into_iter().filter_map(move |a| {
+                        if let Anchor::Code(c) = a {
+                            if c.rel_path == code_file_clone {
+                                return Some(serde_json::json!({
+                                    "line_start": c.line_start,
+                                    "line_end": c.line_end,
+                                    "color": color,
+                                    "link_id": id,
+                                }));
+                            }
+                        }
+                        None
+                    })
+                })
+                .collect();
+            if !code_highlights.is_empty() {
+                if let Ok(json) = serde_json::to_string(&code_highlights) {
+                    let _ = js_apply_code_link_highlights(json);
+                }
+            }
+
+            // Update spline paths
+            let rects_json = js_get_link_anchor_rects();
+            if let Ok(rects) = serde_json::from_str::<Vec<LinkAnchorRect>>(&rects_json) {
+                link_spline_paths.set(build_spline_paths(&rects, &links_snap));
+            }
+        });
+    }
+
+    {
+        let links = links;
+        let mut link_spline_paths = link_spline_paths;
+        let mut scroll_listener_handle = scroll_listener_handle;
+        use_effect(move || {
+            let closure = Closure::<dyn FnMut()>::new(move || {
+                let links_snap = links.read().clone();
+                let rects_json = js_get_link_anchor_rects();
+                if let Ok(rects) = serde_json::from_str::<Vec<LinkAnchorRect>>(&rects_json) {
+                    link_spline_paths.set(build_spline_paths(&rects, &links_snap));
+                }
+            });
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let cb = closure.as_ref().unchecked_ref();
+                for id in ["pdf-root", "code-view"] {
+                    if let Some(el) = doc.get_element_by_id(id) {
+                        let _ = el.add_event_listener_with_callback("scroll", cb);
+                    }
+                }
+            }
+            scroll_listener_handle.set(Some(closure));
+        });
+    }
+
+    {
+        use_effect(move || {
+            js_setup_spline_tooltip("spline-overlay".to_string(), "link-tooltip".to_string());
+        });
+    }
+
     let chat_items = agent_chat_items.read().clone();
     let filter_value = chat_filter.read().clone();
     let filtered_chat_items: Vec<AgentChatItem> = chat_items
@@ -863,8 +1115,7 @@ pub fn App() -> Element {
             role == "separator"
                 || filter_value == "all"
                 || role == filter_value
-                || (filter_value == "tool"
-                    && (role == "tool-call" || role == "tool-result"))
+                || (filter_value == "tool" && (role == "tool-call" || role == "tool-result"))
                 || (filter_value == "network" && role == "network")
         })
         .cloned()
@@ -881,6 +1132,49 @@ pub fn App() -> Element {
     });
     let detail_title = agent_detail_title.read().clone();
     let detail_content = agent_detail_content.read().clone();
+
+    let file_link_map: std::collections::HashMap<String, Vec<u64>> = {
+        let mut map: std::collections::HashMap<String, Vec<u64>> = std::collections::HashMap::new();
+        for link in links.read().iter() {
+            for anchor in [&link.a, &link.b] {
+                if let Anchor::Code(c) = anchor {
+                    map.entry(c.rel_path.clone()).or_default().push(link.id);
+                }
+            }
+        }
+        map
+    };
+
+    let svg_content = {
+        let paths = link_spline_paths.read();
+        let path_els: String = paths
+            .iter()
+            .map(|p| {
+                let d = bezier_d(p.pdf_x, p.pdf_y, p.code_x, p.code_y);
+                let (vis_w, hit_w) = if p.is_tree { (3.0_f32, 18_u32) } else { (2.0_f32, 14_u32) };
+                let is_tree_str = if p.is_tree { "true" } else { "false" };
+                let filename_safe = p.filename
+                    .replace('&', "&amp;").replace('"', "&quot;");
+                // encode links_info as JSON for the tooltip
+                let links_json: String = {
+                    let items: Vec<String> = p.links_info.iter().map(|(m, n)| {
+                        let n_safe = n.replace('\\', "\\\\").replace('"', "\\\"");
+                        format!(r#"{{"matches":{},"note":"{}"}}"#, m, n_safe)
+                    }).collect();
+                    format!("[{}]", items.join(","))
+                };
+                let links_json_safe = links_json
+                    .replace('&', "&amp;").replace('"', "&quot;");
+                format!(
+                    r#"<g data-is-tree="{is_tree_str}" data-filename="{filename_safe}" data-links-json="{links_json_safe}"><path d="{d}" stroke="{}" stroke-width="{vis_w}" fill="none" opacity="0.75" pointer-events="none"/><path d="{d}" stroke="transparent" stroke-width="{hit_w}" fill="none" pointer-events="stroke" style="cursor:help"/></g>"#,
+                    p.color
+                )
+            })
+            .collect();
+        format!(
+            r#"<svg style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible;z-index:20">{path_els}</svg>"#
+        )
+    };
 
     rsx! {
         style { "{APP_CSS}" }
@@ -1015,7 +1309,7 @@ pub fn App() -> Element {
             }
             p { "{status}" }
             p { "{results_status}" }
-            div { class: "workspace",
+            div { id: "workspace", class: "workspace",
                 div { class: "panel panel-pdf",
                     h3 { "Paper & Documentation" }
                     div { class: "tab-bar",
@@ -1109,6 +1403,12 @@ pub fn App() -> Element {
                                     button {
                                         class: if *selected_code_file.read() == entry.rel_path.clone().unwrap_or_default() { "file-entry active" } else { "file-entry" },
                                         style: format!("padding-left: {}px;", entry.depth * 14 + 8),
+                                        "data-rel-path": entry.rel_path.clone().unwrap_or_default(),
+                                        "data-link-ids": {
+                                            let rel = entry.rel_path.clone().unwrap_or_default();
+                                            let ids = file_link_map.get(&rel).cloned().unwrap_or_default();
+                                            serde_json::to_string(&ids).unwrap_or_default()
+                                        },
                                         onclick: {
                                             let file = entry.rel_path.clone().unwrap_or_default();
                                             move |_| {
@@ -1135,11 +1435,21 @@ pub fn App() -> Element {
                                             }
                                         },
                                         "{entry.label}"
+                                        if let Some(ids) = file_link_map.get(&entry.rel_path.clone().unwrap_or_default()) {
+                                            span { class: "link-dots",
+                                                for lid in ids.iter().take(5) {
+                                                    span {
+                                                        class: "link-dot",
+                                                        style: format!("background:{}", link_color(*lid)),
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                        pre { class: "code-view",
+                        pre { class: "code-view", id: "code-view",
                             code {
                                 id: "source-code-block",
                             }
@@ -1411,6 +1721,12 @@ pub fn App() -> Element {
                         }
                     }
                 }
+                div {
+                    class: "spline-overlay",
+                    id: "spline-overlay",
+                    dangerous_inner_html: "{svg_content}",
+                }
+                div { id: "link-tooltip", class: "link-tooltip" }
             }
         }
     }
