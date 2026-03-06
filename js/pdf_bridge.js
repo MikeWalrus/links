@@ -1136,6 +1136,85 @@ export function setupSplineTooltip(overlayId, tooltipId) {
     }
   }
 
+  function scrollIntoContainer(container, target, align = 'center') {
+    if (!container || !target) return;
+    const cr = container.getBoundingClientRect();
+    const tr = target.getBoundingClientRect();
+    const pad = 10;
+    let delta;
+    if (align === 'start') {
+      delta = (tr.top - cr.top) - pad;
+    } else if (align === 'end') {
+      delta = (tr.bottom - cr.bottom) + pad;
+    } else {
+      delta = (tr.top + tr.height / 2) - (cr.top + cr.height / 2);
+    }
+    container.scrollTop += delta;
+  }
+
+  function findFileEntryForLinkId(linkId) {
+    const entries = document.querySelectorAll('.file-entry[data-link-ids]');
+    for (const el of entries) {
+      try {
+        const ids = JSON.parse(el.dataset.linkIds || '[]');
+        if (Array.isArray(ids) && ids.includes(linkId)) return el;
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  function preferredAlignForGroup(g) {
+    const overlayRect = overlay.getBoundingClientRect();
+    const y = Number(g?.dataset?.pdfY);
+    if (!Number.isFinite(y) || overlayRect.height <= 0) return 'center';
+    const ratio = y / overlayRect.height;
+    if (ratio <= 0.2) return 'start';
+    if (ratio >= 0.8) return 'end';
+    return 'center';
+  }
+
+  function scrollToCodeTargetByIds(linkIds, align = 'center') {
+    if (!Array.isArray(linkIds) || linkIds.length === 0) return;
+    const codeView = document.getElementById('code-view');
+    const firstOverlay = linkIds
+      .map((id) => document.querySelector(`.code-link-highlight[data-link-id="${id}"]`))
+      .find(Boolean);
+    if (firstOverlay && codeView) {
+      scrollIntoContainer(codeView, firstOverlay, align);
+      return;
+    }
+
+    // If the overlay isn't in the current file, reveal via file tree entry.
+    const fileTree = document.querySelector('.file-tree');
+    const entry = linkIds.map((id) => findFileEntryForLinkId(id)).find(Boolean);
+    if (!entry) return;
+    if (fileTree) scrollIntoContainer(fileTree, entry);
+
+    const wasActive = entry.classList.contains('active');
+    if (!wasActive) {
+      entry.click();
+    }
+
+    // Wait for async file load + highlight render, then scroll code view.
+    let attempts = 0;
+    const maxAttempts = 25;
+    const timer = window.setInterval(() => {
+      attempts += 1;
+      const overlay = linkIds
+        .map((id) => document.querySelector(`.code-link-highlight[data-link-id="${id}"]`))
+        .find(Boolean);
+      const codeViewNow = document.getElementById('code-view');
+      if (overlay && codeViewNow) {
+        scrollIntoContainer(codeViewNow, overlay, align);
+        window.clearInterval(timer);
+        return;
+      }
+      if (attempts >= maxAttempts) {
+        window.clearInterval(timer);
+      }
+    }, 100);
+  }
+
   overlay.addEventListener('mouseover', (e) => {
     const g = e.target.closest?.('g[data-links-json]');
     if (g === activeGroup) return;
@@ -1145,6 +1224,7 @@ export function setupSplineTooltip(overlayId, tooltipId) {
     highlightGroup(g, true);
 
     const isTree = g.dataset.isTree === 'true';
+    const matchState = g.dataset.matchState || '';
     const filename = g.dataset.filename || '';
     let links;
     try { links = JSON.parse(g.dataset.linksJson || '[]'); } catch { links = []; }
@@ -1152,7 +1232,10 @@ export function setupSplineTooltip(overlayId, tooltipId) {
     let html = '';
     if (isTree) {
       const name = filename.split('/').pop() || filename;
-      html += `<p class="tt-filename">${name} — ${links.length} link${links.length !== 1 ? 's' : ''}</p>`;
+      const stateLabel = matchState === 'match'
+        ? 'all match'
+        : (matchState === 'no_match' ? 'all no match' : 'mixed');
+      html += `<p class="tt-filename">${name} — ${links.length} link${links.length !== 1 ? 's' : ''} · ${stateLabel}</p>`;
       for (const l of links) {
         const cls = l.matches ? 'tt-yes' : 'tt-no';
         const sym = l.matches ? '✓' : '✗';
@@ -1188,6 +1271,19 @@ export function setupSplineTooltip(overlayId, tooltipId) {
       activeGroup = null;
       tooltip.style.display = 'none';
     }
+  });
+
+  overlay.addEventListener('click', (e) => {
+    const g = e.target.closest?.('g[data-links-json]');
+    if (!g) return;
+    let links;
+    try { links = JSON.parse(g.dataset.linksJson || '[]'); } catch { links = []; }
+    const linkIds = (Array.isArray(links) ? links : [])
+      .map((l) => Number(l.id))
+      .filter((id) => Number.isFinite(id) && id > 0);
+    if (linkIds.length === 0) return;
+    e.preventDefault();
+    scrollToCodeTargetByIds(linkIds, preferredAlignForGroup(g));
   });
 }
 

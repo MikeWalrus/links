@@ -125,6 +125,8 @@ pub fn sentence_char_range(tokens: &[TokenInfo], range: &SentenceRange) -> (usiz
 
 pub fn build_selection_instruction(
     task_type: &str,
+    origin_kind: &str,
+    origin_ref: &str,
     selection: Option<&SelectionLineColumns>,
     sentence_text: &str,
 ) -> String {
@@ -136,8 +138,14 @@ pub fn build_selection_instruction(
     } else {
         "- line_start=(unavailable)\n- col_start=(unavailable)\n- line_end=(unavailable)\n- col_end=(unavailable)".to_string()
     };
+    let origin_line = if origin_ref.is_empty() {
+        format!("Origin: {origin_kind}")
+    } else {
+        format!("Origin: {origin_kind}\n{origin_ref}")
+    };
     format!(
-        "Handle a {task_type} task:\n\
+        "Handle a {task_type} task.\n\
+{origin_line}\n\
 Selection:\n\
 {location}\n\
 - selected_text=\"{sentence_text}\""

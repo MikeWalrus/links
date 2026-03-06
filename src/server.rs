@@ -6,12 +6,14 @@ use crate::config::{
     build_sandbox_paths, collect_absolute_files_recursively, collect_files_recursively,
     load_agent_config, load_file_locations, load_result_paths, resolve_path_from_config_location,
 };
+use crate::paper_code_links::reload_links_cache;
 #[cfg(feature = "server")]
 use crate::task_specs::TaskSpec;
 use crate::text::render_result_filename;
 use crate::types::{
     AgentEventsResponse, AgentServerRequest, AgentSessionStartResponse, CodeFileResponse,
-    LinksWorkspaceResponse, PdfBytesResponse, ResultWriteRequest, ResultWriteResponse,
+    LinkDiscoveryOutput, LinksWorkspaceResponse, PdfBytesResponse, ResultWriteRequest,
+    ResultWriteResponse,
 };
 use dioxus::prelude::*;
 
@@ -28,6 +30,9 @@ use links_agent::{
 };
 #[cfg(feature = "server")]
 use links_agent::{ModelRouter, TaskDefinition, TaskInput};
+
+#[cfg(feature = "server")]
+const RETRYABLE_VALIDATION_PREFIX: &str = "retryable_validation: ";
 
 #[cfg(feature = "server")]
 #[derive(Clone, Debug)]
@@ -57,8 +62,10 @@ impl TaskDefinition for UiTaskDefinition {
     }
 
     fn validate_output(&self, output: &serde_json::Value) -> Result<(), String> {
-        let _ = output;
-        Ok(())
+        match self.task_type.as_str() {
+            "link_discovery" => validate_link_discovery_output(output),
+            _ => Ok(()),
+        }
     }
 
     fn tool_definitions(&self) -> Vec<ToolDefinition> {
@@ -77,8 +84,315 @@ impl TaskDefinition for UiTaskDefinition {
 }
 
 #[cfg(feature = "server")]
+fn validate_link_discovery_output(output: &serde_json::Value) -> Result<(), String> {
+    let parsed: LinkDiscoveryOutput = serde_json::from_value(output.clone())
+        .map_err(|e| format!("invalid submit_links payload: {e}"))?;
+
+    let (cfg, cfg_path) = load_file_locations();
+    let code_root = resolve_path_from_config_location(&cfg_path, &cfg.code.dir)
+        .map_err(|e| format!("failed to resolve code root for rel_path validation: {e}"))?;
+    let mut code_files = Vec::new();
+    collect_files_recursively(&code_root, &code_root, &mut code_files)
+        .map_err(|e| format!("failed to enumerate code files for rel_path validation: {e}"))?;
+    let code_files = code_files
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+    let mut paper_text: Option<String> = None;
+    let mut file_text_cache: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
+    for (group_idx, group) in parsed.groups.iter().enumerate() {
+        validate_anchor_rel_path(
+            &group.origin,
+            &code_files,
+            &cfg,
+            &cfg_path,
+            &code_root,
+            &mut paper_text,
+            &mut file_text_cache,
+            group_idx,
+            true,
+        )?;
+        for (link_idx, link) in group.links.iter().enumerate() {
+            validate_anchor_rel_path(
+                link,
+                &code_files,
+                &cfg,
+                &cfg_path,
+                &code_root,
+                &mut paper_text,
+                &mut file_text_cache,
+                group_idx,
+                false,
+            )
+            .map_err(|e| format!("{e} (link index {link_idx})"))?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "server")]
+fn validate_anchor_rel_path(
+    anchor: &crate::types::AnchorResult,
+    code_files: &std::collections::HashSet<String>,
+    cfg: &crate::config::FileLocationsConfig,
+    cfg_path: &std::path::Path,
+    code_root: &std::path::Path,
+    paper_text: &mut Option<String>,
+    file_text_cache: &mut std::collections::HashMap<String, String>,
+    group_idx: usize,
+    is_origin: bool,
+) -> Result<(), String> {
+    let role = if is_origin { "origin" } else { "link" };
+    if !is_origin && anchor.note.trim().is_empty() {
+        return Err(format!("group {group_idx} {role} note must be non-empty"));
+    }
+    match anchor.kind.as_str() {
+        "Paper" => {
+            if !anchor.rel_path.is_empty() {
+                return Err(format!(
+                    "group {group_idx} {role} rel_path must be empty for Paper anchors"
+                ));
+            }
+            if paper_text.is_none() {
+                let result_cfg = load_result_paths();
+                let base_dir = std::path::PathBuf::from(&result_cfg.base_dir);
+                let text_name = render_result_filename(&result_cfg.text_filename);
+                let text_path = base_dir.join(text_name);
+                let raw = std::fs::read_to_string(&text_path).map_err(|e| {
+                    format!(
+                        "failed to read paper text for span validation '{}': {e}",
+                        text_path.display()
+                    )
+                })?;
+                *paper_text = Some(raw);
+            }
+            if let Some(text) = paper_text.as_ref() {
+                validate_text_span(text, anchor, group_idx, role, "paper text")?;
+            }
+            validate_sentence_quality(anchor, group_idx, role)?;
+        }
+        "Code" => {
+            if anchor.rel_path.is_empty() {
+                return Err(format!(
+                    "group {group_idx} {role} rel_path must be non-empty for Code anchors"
+                ));
+            }
+            if std::path::Path::new(&anchor.rel_path).is_absolute() {
+                return Err(format!(
+                    "group {group_idx} {role} rel_path must be relative for Code anchors: '{}'",
+                    anchor.rel_path
+                ));
+            }
+            if !code_files.contains(&anchor.rel_path) {
+                return Err(format!(
+                    "group {group_idx} {role} rel_path '{}' is not a file under configured code.dir",
+                    anchor.rel_path
+                ));
+            }
+            let key = format!("code:{}", anchor.rel_path);
+            if !file_text_cache.contains_key(&key) {
+                let path = code_root.join(&anchor.rel_path);
+                let raw = std::fs::read_to_string(&path).map_err(|e| {
+                    format!(
+                        "failed to read code file '{}' for span validation: {e}",
+                        path.display()
+                    )
+                })?;
+                file_text_cache.insert(key.clone(), raw);
+            }
+            if let Some(text) = file_text_cache.get(&key) {
+                validate_text_span(text, anchor, group_idx, role, "code file")?;
+            }
+        }
+        "Doc" => {
+            if anchor.rel_path.is_empty() {
+                return Err(format!(
+                    "group {group_idx} {role} rel_path must be non-empty for Doc anchors"
+                ));
+            }
+            let requested = std::path::PathBuf::from(&anchor.rel_path);
+            let requested = if requested.is_absolute() {
+                requested.canonicalize().map_err(|e| {
+                    format!(
+                        "group {group_idx} {role} doc rel_path '{}' could not be resolved: {e}",
+                        anchor.rel_path
+                    )
+                })?
+            } else {
+                cfg_path
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join(requested)
+                    .canonicalize()
+                    .map_err(|e| {
+                        format!(
+                            "group {group_idx} {role} doc rel_path '{}' could not be resolved: {e}",
+                            anchor.rel_path
+                        )
+                    })?
+            };
+
+            let mut doc_allowed = false;
+            for p in cfg.documentation.paths.iter() {
+                let resolved = resolve_path_from_config_location(cfg_path, p).map_err(|e| {
+                    format!(
+                        "failed to resolve configured documentation path '{}': {e}",
+                        p
+                    )
+                })?;
+                if (resolved.is_dir() && requested.starts_with(&resolved))
+                    || (resolved.is_file() && requested == resolved)
+                {
+                    doc_allowed = true;
+                    break;
+                }
+            }
+            if !doc_allowed {
+                return Err(format!(
+                    "group {group_idx} {role} doc rel_path '{}' is outside configured documentation paths",
+                    anchor.rel_path
+                ));
+            }
+
+            let key = format!("doc:{}", requested.to_string_lossy());
+            if !file_text_cache.contains_key(&key) {
+                let raw = std::fs::read_to_string(&requested).map_err(|e| {
+                    format!(
+                        "failed to read documentation file '{}' for span validation: {e}",
+                        requested.display()
+                    )
+                })?;
+                file_text_cache.insert(key.clone(), raw);
+            }
+            if let Some(text) = file_text_cache.get(&key) {
+                validate_text_span(text, anchor, group_idx, role, "documentation file")?;
+            }
+        }
+        other => {
+            return Err(format!(
+                "group {group_idx} {role} has invalid kind '{other}'"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "server")]
+fn validate_text_span(
+    text: &str,
+    anchor: &crate::types::AnchorResult,
+    group_idx: usize,
+    role: &str,
+    source_label: &str,
+) -> Result<(), String> {
+    let line_start = anchor.line_start;
+    let col_start = anchor.col_start;
+    let line_end = anchor.line_end;
+    let col_end = anchor.col_end;
+
+    if line_start < 1 || col_start < 1 || line_end < 1 || col_end < 1 {
+        return Err(format!(
+            "group {group_idx} {role} has invalid span; line/col must be >= 1 (got line_start={line_start}, col_start={col_start}, line_end={line_end}, col_end={col_end})"
+        ));
+    }
+    if (line_end, col_end) < (line_start, col_start) {
+        return Err(format!(
+            "group {group_idx} {role} has invalid span ordering; end precedes start"
+        ));
+    }
+
+    let lines: Vec<&str> = text.split('\n').collect();
+    let line_count = lines.len() as i64;
+    if line_start > line_count || line_end > line_count {
+        return Err(format!(
+            "group {group_idx} {role} span lines are out of range for {source_label}; max line is {line_count}"
+        ));
+    }
+
+    let start_len = lines[(line_start - 1) as usize].chars().count() as i64;
+    let end_len = lines[(line_end - 1) as usize].chars().count() as i64;
+    if col_start > start_len + 1 {
+        return Err(format!(
+            "group {group_idx} {role} col_start {col_start} is out of range for line {line_start} (length {start_len})"
+        ));
+    }
+    if col_end > end_len + 1 {
+        return Err(format!(
+            "group {group_idx} {role} col_end {col_end} is out of range for line {line_end} (length {end_len})"
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "server")]
+fn validate_sentence_quality(
+    anchor: &crate::types::AnchorResult,
+    group_idx: usize,
+    role: &str,
+) -> Result<(), String> {
+    let text = anchor.display_text.trim();
+    if text.is_empty() {
+        return Err(format!(
+            "{RETRYABLE_VALIDATION_PREFIX}group {group_idx} {role} display_text is empty; expected one complete sentence"
+        ));
+    }
+
+    let words = text
+        .split_whitespace()
+        .filter(|w| w.chars().any(|c| c.is_alphanumeric()))
+        .count();
+    if words < 3 {
+        return Err(format!(
+            "{RETRYABLE_VALIDATION_PREFIX}group {group_idx} {role} display_text is too short to be a complete sentence: '{}'",
+            anchor.display_text
+        ));
+    }
+
+    let starts_like_sentence = text
+        .chars()
+        .find(|c| !c.is_whitespace())
+        .map(|c| c.is_uppercase() || c.is_ascii_digit() || matches!(c, '"' | '\'' | '(' | '['))
+        .unwrap_or(false);
+    if !starts_like_sentence {
+        return Err(format!(
+            "{RETRYABLE_VALIDATION_PREFIX}group {group_idx} {role} display_text does not look like a sentence start: '{}'",
+            anchor.display_text
+        ));
+    }
+
+    let ends_like_sentence = {
+        let trimmed = text.trim_end_matches(|c: char| matches!(c, '"' | '\'' | ')' | ']'));
+        trimmed.ends_with('.') || trimmed.ends_with('?') || trimmed.ends_with('!')
+    };
+    if !ends_like_sentence {
+        return Err(format!(
+            "{RETRYABLE_VALIDATION_PREFIX}group {group_idx} {role} display_text does not end like a complete sentence: '{}'",
+            anchor.display_text
+        ));
+    }
+
+    // Heuristic: if there are multiple sentence terminators, it's likely more than one sentence.
+    let terminators = text
+        .chars()
+        .filter(|c| matches!(c, '.' | '?' | '!'))
+        .count();
+    if terminators > 1 {
+        return Err(format!(
+            "{RETRYABLE_VALIDATION_PREFIX}group {group_idx} {role} display_text appears to contain multiple sentences: '{}'",
+            anchor.display_text
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "server")]
 static AGENT_CONTEXT: once_cell::sync::Lazy<Mutex<AgentContext>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(AgentContext::new(24_000)));
+    once_cell::sync::Lazy::new(|| Mutex::new(AgentContext::new(0)));
 
 #[cfg(feature = "server")]
 #[derive(Default)]
@@ -288,11 +602,9 @@ pub async fn start_agent_task(
             let endpoint = agent_cfg.openai_api_base.as_deref().ok_or_else(|| {
                 ServerFnError::new("basic_auth provider requires openai_api_base to be set")
             })?;
-            let provider = BasicAuthProvider::from_env(
-                agent_cfg.basic_auth_username.as_deref(),
-                endpoint,
-            )
-            .map_err(|e| ServerFnError::new(format!("provider init failed: {e}")))?;
+            let provider =
+                BasicAuthProvider::from_env(agent_cfg.basic_auth_username.as_deref(), endpoint)
+                    .map_err(|e| ServerFnError::new(format!("provider init failed: {e}")))?;
             router.register("basic_auth", std::sync::Arc::new(provider));
         } else {
             let provider = OpenRouterProvider::from_env()
@@ -423,6 +735,32 @@ pub async fn poll_agent_events(
             status_detail,
             waiting,
         })
+    }
+}
+
+#[server]
+pub async fn reload_backend_state() -> Result<(), ServerFnError> {
+    #[cfg(not(feature = "server"))]
+    {
+        return Err(ServerFnError::new("server feature not enabled"));
+    }
+
+    #[cfg(feature = "server")]
+    {
+        {
+            let mut context = AGENT_CONTEXT
+                .lock()
+                .map_err(|_| ServerFnError::new("agent context lock poisoned"))?;
+            context.replace_items(Vec::new());
+        }
+        {
+            let mut sessions = AGENT_SESSIONS
+                .lock()
+                .map_err(|_| ServerFnError::new("agent sessions lock poisoned"))?;
+            sessions.clear();
+        }
+        reload_links_cache().await?;
+        Ok(())
     }
 }
 

@@ -2,7 +2,9 @@
 use links_agent::schema::{schemars_parameters, ToolDefinition};
 
 #[cfg(feature = "server")]
-use crate::config::{collect_files_recursively, load_file_locations, resolve_path_from_config_location};
+use crate::config::{
+    collect_files_recursively, load_file_locations, resolve_path_from_config_location,
+};
 #[cfg(feature = "server")]
 use crate::types::{LinkDiscoveryOutput, SentenceExtractionOutput};
 
@@ -25,7 +27,7 @@ impl TaskSpec {
             },
             "link_discovery" => Self {
                 system_prompt: link_discovery_prompt(load_code_context()),
-                result_tool_name: Some("submit_code_links"),
+                result_tool_name: Some("submit_links"),
                 tools: vec![link_discovery_tool_definition()],
             },
             _ => Self {
@@ -52,30 +54,47 @@ Use the `extract_sentence_result` tool to submit the final result."
 #[cfg(feature = "server")]
 fn link_discovery_prompt(code_context: String) -> String {
     format!(
-        "You are given a user-selected passage from a paper.\n\
+        "You are given a selected passage. The instruction tells you the origin kind (Paper, Doc, or Code).\n\
 \n\
-Step 1 — Find the exact sentence:\n\
-{SENTENCE_FINDING_RULES}\n\
+Step 1 — Find the exact location in the origin:\n\
+{PAPER_ANCHOR_RULES}\n\
+{CODE_ANCHOR_RULES}\n\
+{DOC_ANCHOR_RULES}\n\
 \n\
-Step 2 — Search the codebase for implementations:\n\
+Step 2 — Search for corresponding locations:\n\
+- For a Paper or Doc origin: search the codebase for code that implements or relates to the selected passage.\n\
+- For a Code origin: search results/paper.txt for sentences that describe or relate to the selected code.\n\
+- Use the shell to search source files.\n\
+- For each candidate, read enough of the file (including function bodies, not just signatures) to judge whether it actually matches and to find the specific lines.\n\
 {code_context}\n\
-- Use the shell to search source files for code that corresponds to this sentence.\n\
-- Look for function names, variable names, algorithms, constants, or patterns mentioned or implied by the sentence.\n\
-- For each candidate, read enough context to judge whether it actually matches.\n\
 \n\
-Step 3 — Submit with `submit_code_links`:\n\
-- sentence: exact sentence bounds (same rules as above).\n\
-- links: each discovered code span with:\n\
-  - rel_path: path relative to the code root.\n\
-  - line_start/col_start/line_end/col_end: exact bounds of the relevant block.\n\
-  - display_snippet: first line or signature of the code span.\n\
-  - matches: true if the code faithfully implements or reflects the sentence; false if it diverges.\n\
-  - note: brief reason for the match or description of the divergence; empty string if none.\n\
+Step 3 — Submit with `submit_links`:\n\
+- groups: one or more (origin → links) pairs. Use multiple groups if the selection\n\
+  spans several distinct concepts that each link to different targets.\n\
+  Each group has:\n\
+  - origin: the exact passage in the source file that this group is about.\n\
+    - kind: \"Paper\", \"Doc\", or \"Code\" (matches the instruction).\n\
+    - display_text: the selected sentence (Paper/Doc) or first line of the selected code (Code).\n\
+    - line_start/col_start/line_end/col_end: exact bounds of that passage.\n\
+    - page: page number (0 if not Paper).\n\
+    - rel_path: relative path (empty string if Paper).\n\
+    - matches: set to false.\n\
+    - note: can be empty.\n\
+  - links: each discovered corresponding location with:\n\
+    - kind: \"Paper\", \"Doc\", or \"Code\".\n\
+    - display_text: first line or summary of the span.\n\
+    - line_start/col_start/line_end/col_end: exact bounds.\n\
+    - page: page number (0 if not Paper).\n\
+    - rel_path: path relative to the code root (empty string if Paper).\n\
+    - matches: true if it faithfully implements/describes the origin; false if it diverges.\n\
+    - note: reason or description; never leave this empty.\n\
 \n\
 Rules:\n\
-- Do not include links you cannot find evidence for in the source files.\n\
+- Do not include links you cannot find evidence for.\n\
 - An empty links list is a valid result.\n\
-- Do not add extra fields."
+- All i64 fields must be non-negative integers.\n\
+- For Code link targets: point to the specific lines that implement the described behaviour, not just the function signature. Read the function body before deciding on bounds.\n\
+- If you submit multiple groups for the same selection, each group must link to the targets corresponding to its own origin."
     )
 }
 
@@ -104,7 +123,7 @@ fn default_prompt() -> String {
         .to_string()
 }
 
-// ── shared sentence-finding rules (injected into both prompts) ────────────────
+// ── per-origin anchor rules (injected into the link_discovery prompt) ─────────
 
 #[cfg(feature = "server")]
 const SENTENCE_FINDING_RULES: &str = "\
@@ -117,6 +136,28 @@ Rules:\n\
 2. display_sentence must be the full sentence (spacing/hyphenation may be normalised).\n\
 3. line/col values must point to that sentence in the plaintext file.\n\
 4. Read the lines surrounding the user selection if needed to find the correct boundaries.";
+
+#[cfg(feature = "server")]
+const PAPER_ANCHOR_RULES: &str = "\
+If origin is Paper:\n\
+- Read plaintext from results/paper.txt.\n\
+- Do not read results/paper.index.json (internal-only).\n\
+- Find the exact sentence boundaries matching the user selection.\n\
+- If the user selected multiple sentences, each group's origin must cover exactly one sentence.\n\
+- display_text must be the full sentence (spacing/hyphenation may be normalised).\n\
+- line/col must point to that sentence in the plaintext file.";
+
+#[cfg(feature = "server")]
+const CODE_ANCHOR_RULES: &str = "\
+If origin is Code:\n\
+- The line/col in the instruction already locate the selection in the source file; use them as-is for the origin bounds.\n\
+- display_text should be the first line of the selected code.";
+
+#[cfg(feature = "server")]
+const DOC_ANCHOR_RULES: &str = "\
+If origin is Doc:\n\
+- The line/col in the instruction already locate the selection in the documentation file.\n\
+- display_text should be the full selected sentence or heading.";
 
 // ── tool definitions ──────────────────────────────────────────────────────────
 
@@ -135,8 +176,8 @@ fn sentence_extraction_tool_definition() -> ToolDefinition {
 fn link_discovery_tool_definition() -> ToolDefinition {
     ToolDefinition {
         tool_type: "function",
-        name: "submit_code_links".to_string(),
-        description: "Submit the sentence bounds and any discovered code links.".to_string(),
+        name: "submit_links".to_string(),
+        description: "Submit the origin anchor and any discovered corresponding links.".to_string(),
         strict: Some(true),
         parameters: schemars_parameters::<LinkDiscoveryOutput>(),
     }

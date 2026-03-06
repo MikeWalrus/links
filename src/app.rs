@@ -11,7 +11,7 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::{CloseEvent, Event, MessageEvent, WebSocket};
 
 use crate::agent_chat::{event_to_chat_items, take_next_id};
-use crate::code_tree::{all_dir_paths_from_files, build_code_tree_entries};
+use crate::code_tree::build_code_tree_entries;
 use crate::js_bridge::{
     js_apply_code_link_highlights, js_clear_code_link_highlights, js_clear_link_highlights,
     js_create_pdf_object_url, js_get_link_anchor_rects, js_get_results_payload,
@@ -23,7 +23,7 @@ use crate::js_bridge::{
 use crate::paper_code_links::{load_links, save_link};
 use crate::server::{
     load_code_file, load_documentation_file, load_links_workspace, load_paper_bytes_for_path,
-    start_agent_task, write_results_files,
+    reload_backend_state, start_agent_task, write_results_files,
 };
 use crate::styles::APP_CSS;
 use crate::text::{
@@ -61,8 +61,8 @@ struct SplinePath {
     color: String,
     is_tree: bool,
     filename: String,
-    // (matches, note) for each link represented by this spline
-    links_info: Vec<(bool, String)>,
+    // (id, matches, note) for each link represented by this spline
+    links_info: Vec<(u64, bool, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +104,48 @@ fn bezier_d(x1: f64, y1: f64, x2: f64, y2: f64) -> String {
     format!("M {x1:.1} {y1:.1} C {cx:.1} {y1:.1} {cx:.1} {y2:.1} {x2:.1} {y2:.1}")
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplineMatchState {
+    Match,
+    NoMatch,
+    Mixed,
+}
+
+fn spline_match_state(links_info: &[(u64, bool, String)]) -> SplineMatchState {
+    let mut has_match = false;
+    let mut has_no_match = false;
+    for (_, matches, _) in links_info {
+        if *matches {
+            has_match = true;
+        } else {
+            has_no_match = true;
+        }
+    }
+    match (has_match, has_no_match) {
+        (true, false) => SplineMatchState::Match,
+        (false, true) => SplineMatchState::NoMatch,
+        _ => SplineMatchState::Mixed,
+    }
+}
+
+fn muted_hex(hex: &str) -> String {
+    let clean = hex.strip_prefix('#').unwrap_or(hex);
+    if clean.len() != 6 {
+        return hex.to_string();
+    }
+    let parse = |s: &str| u8::from_str_radix(s, 16).ok();
+    let (Some(r), Some(g), Some(b)) = (
+        parse(&clean[0..2]),
+        parse(&clean[2..4]),
+        parse(&clean[4..6]),
+    ) else {
+        return hex.to_string();
+    };
+    let gray = 128.0_f32;
+    let mix = |c: u8| ((c as f32) * 0.6 + gray * 0.4).round().clamp(0.0, 255.0) as u8;
+    format!("#{:02x}{:02x}{:02x}", mix(r), mix(g), mix(b))
+}
+
 fn build_spline_paths(rects: &[LinkAnchorRect], links: &[crate::types::Link]) -> Vec<SplinePath> {
     let mut result = Vec::new();
 
@@ -118,38 +160,32 @@ fn build_spline_paths(rects: &[LinkAnchorRect], links: &[crate::types::Link]) ->
                 color: link_color(link.id).to_string(),
                 is_tree: false,
                 filename: String::new(),
-                links_info: vec![(link.matches, link.note.clone())],
+                links_info: vec![(link.id, link.matches, link.note.clone())],
             });
         }
     }
 
-    // Tree: group by code position → one spline per file
+    // Tree: keep one spline per link id (anchored at file row), so each
+    // paper anchor remains visible even when multiple links target one file.
     let tree_rects: Vec<&LinkAnchorRect> = rects
         .iter()
         .filter(|r| r.is_tree && r.pdf_visible)
         .collect();
 
-    let mut seen: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<(u64, u64, u64)> = std::collections::HashSet::new();
     for r in &tree_rects {
-        let key = (r.code_x.to_bits(), r.code_y.to_bits());
+        let key = (r.code_x.to_bits(), r.code_y.to_bits(), r.link_id);
         if !seen.insert(key) {
             continue;
         }
-        let group: Vec<&&LinkAnchorRect> = tree_rects
+        let links_info: Vec<(u64, bool, String)> = links
             .iter()
-            .filter(|r2| {
-                r2.code_x.to_bits() == r.code_x.to_bits()
-                    && r2.code_y.to_bits() == r.code_y.to_bits()
-            })
-            .collect();
-        let links_info: Vec<(bool, String)> = group
+            .find(|l| l.id == r.link_id)
+            .map(|l| vec![(l.id, l.matches, l.note.clone())])
+            .unwrap_or_default();
+        let color = links
             .iter()
-            .filter_map(|gr| links.iter().find(|l| l.id == gr.link_id))
-            .map(|l| (l.matches, l.note.clone()))
-            .collect();
-        let color = group
-            .first()
-            .and_then(|gr| links.iter().find(|l| l.id == gr.link_id))
+            .find(|l| l.id == r.link_id)
             .map(|l| link_color(l.id).to_string())
             .unwrap_or_else(|| "#94a3b8".to_string());
         result.push(SplinePath {
@@ -209,6 +245,7 @@ pub fn App() -> Element {
     let on_click_callback = use_signal(|| None::<Closure<dyn FnMut(wasm_bindgen::JsValue)>>);
     let websocket_handle = use_signal(|| None::<WebSocket>);
     let mut pdf_render_epoch = use_signal(|| 0_u64);
+    let mut code_render_epoch = use_signal(|| 0_u64);
     let link_spline_paths = use_signal(Vec::<SplinePath>::new);
     let scroll_listener_handle = use_signal(|| None::<Closure<dyn FnMut()>>);
 
@@ -221,16 +258,22 @@ pub fn App() -> Element {
             let language = language_for_path(&selected_code_file.read()).to_string();
 
             spawn_local(async move {
-                if let Err(err) = js_render_highlighted_code(
+                match js_render_highlighted_code(
                     "source-code-block".to_string(),
                     current_code,
                     language,
                 )
                 .await
                 {
-                    let msg = js_error_message(&err);
-                    status.set(format!("renderHighlightedCode failed: {msg}"));
-                    web_sys::console::error_2(&"renderHighlightedCode failed".into(), &err);
+                    Ok(_) => {
+                        let next = code_render_epoch.peek().wrapping_add(1);
+                        code_render_epoch.set(next);
+                    }
+                    Err(err) => {
+                        let msg = js_error_message(&err);
+                        status.set(format!("renderHighlightedCode failed: {msg}"));
+                        web_sys::console::error_2(&"renderHighlightedCode failed".into(), &err);
+                    }
                 }
             });
         });
@@ -278,7 +321,6 @@ pub fn App() -> Element {
                             selected_doc_file.set(String::new());
                             documentation_content.set("No documentation files found under configured documentation.paths.".to_string());
                         }
-                        collapsed_dirs.set(all_dir_paths_from_files(&cfg.code_files));
                         if let Some(first) = cfg.code_files.first() {
                             selected_code_file.set(first.clone());
                             match load_code_file(first.clone()).await {
@@ -1004,11 +1046,15 @@ pub fn App() -> Element {
         let links = links;
         let selected_code_file = selected_code_file;
         let pdf_render_epoch = pdf_render_epoch;
+        let code_render_epoch = code_render_epoch;
+        let collapsed_dirs = collapsed_dirs;
         let mut link_spline_paths = link_spline_paths;
         use_effect(move || {
             let links_snap = links.read().clone();
             let code_file = selected_code_file.read().clone();
             let _epoch = *pdf_render_epoch.read();
+            let _code_epoch = *code_render_epoch.read();
+            let _collapsed = collapsed_dirs.read();
 
             js_clear_link_highlights();
             js_clear_code_link_highlights();
@@ -1152,22 +1198,65 @@ pub fn App() -> Element {
             .map(|p| {
                 let d = bezier_d(p.pdf_x, p.pdf_y, p.code_x, p.code_y);
                 let (vis_w, hit_w) = if p.is_tree { (3.0_f32, 18_u32) } else { (2.0_f32, 14_u32) };
+                let match_state = spline_match_state(&p.links_info);
+                let stroke_color = if match_state == SplineMatchState::NoMatch {
+                    muted_hex(&p.color)
+                } else {
+                    p.color.clone()
+                };
+                let (dash, opacity) = match match_state {
+                    SplineMatchState::Match => ("", "0.85"),
+                    SplineMatchState::NoMatch => ("8 6", "0.58"),
+                    SplineMatchState::Mixed => ("10 4 2 4", "0.76"),
+                };
+                let match_state_str = match match_state {
+                    SplineMatchState::Match => "match",
+                    SplineMatchState::NoMatch => "no_match",
+                    SplineMatchState::Mixed => "mixed",
+                };
                 let is_tree_str = if p.is_tree { "true" } else { "false" };
                 let filename_safe = p.filename
                     .replace('&', "&amp;").replace('"', "&quot;");
                 // encode links_info as JSON for the tooltip
                 let links_json: String = {
-                    let items: Vec<String> = p.links_info.iter().map(|(m, n)| {
+                    let items: Vec<String> = p.links_info.iter().map(|(id, m, n)| {
                         let n_safe = n.replace('\\', "\\\\").replace('"', "\\\"");
-                        format!(r#"{{"matches":{},"note":"{}"}}"#, m, n_safe)
+                        format!(r#"{{"id":{},"matches":{},"note":"{}"}}"#, id, m, n_safe)
                     }).collect();
                     format!("[{}]", items.join(","))
                 };
                 let links_json_safe = links_json
                     .replace('&', "&amp;").replace('"', "&quot;");
+                let marker = match match_state {
+                    SplineMatchState::Match => format!(
+                        r#"<circle cx="{:.1}" cy="{:.1}" r="3.2" fill="{}" stroke="white" stroke-width="1.2" pointer-events="none"/>"#,
+                        p.code_x, p.code_y, stroke_color
+                    ),
+                    SplineMatchState::NoMatch => format!(
+                        r#"<path d="M {:.1} {:.1} L {:.1} {:.1} M {:.1} {:.1} L {:.1} {:.1}" stroke="{}" stroke-width="2.0" stroke-linecap="round" pointer-events="none"/>"#,
+                        p.code_x - 4.0,
+                        p.code_y - 4.0,
+                        p.code_x + 4.0,
+                        p.code_y + 4.0,
+                        p.code_x - 4.0,
+                        p.code_y + 4.0,
+                        p.code_x + 4.0,
+                        p.code_y - 4.0,
+                        stroke_color
+                    ),
+                    SplineMatchState::Mixed => format!(
+                        r#"<circle cx="{:.1}" cy="{:.1}" r="4.0" fill="none" stroke="{}" stroke-width="2.0" pointer-events="none"/>"#,
+                        p.code_x, p.code_y, stroke_color
+                    ),
+                };
+                let dash_attr = if dash.is_empty() {
+                    String::new()
+                } else {
+                    format!(r#" stroke-dasharray="{dash}""#)
+                };
                 format!(
-                    r#"<g data-is-tree="{is_tree_str}" data-filename="{filename_safe}" data-links-json="{links_json_safe}"><path d="{d}" stroke="{}" stroke-width="{vis_w}" fill="none" opacity="0.75" pointer-events="none"/><path d="{d}" stroke="transparent" stroke-width="{hit_w}" fill="none" pointer-events="stroke" style="cursor:help"/></g>"#,
-                    p.color
+                    r#"<g data-is-tree="{is_tree_str}" data-match-state="{match_state_str}" data-pdf-y="{:.1}" data-filename="{filename_safe}" data-links-json="{links_json_safe}"><path d="{d}" stroke="{stroke_color}" stroke-width="{vis_w}" fill="none" opacity="{opacity}"{dash_attr} pointer-events="none"/>{marker}<path d="{d}" stroke="transparent" stroke-width="{hit_w}" fill="none" pointer-events="stroke" style="cursor:help"/></g>"#,
+                    p.pdf_y
                 )
             })
             .collect();
@@ -1207,9 +1296,14 @@ pub fn App() -> Element {
                         let mut selected_doc_file = selected_doc_file;
                         let mut collapsed_dirs = collapsed_dirs;
                         let mut selected_code_file = selected_code_file;
+                        let mut links = links;
                         let results_status = results_status;
                         let mut status = status;
                         spawn_local(async move {
+                            if let Err(err) = reload_backend_state().await {
+                                status.set(format!("backend state reload failed: {err}"));
+                                return;
+                            }
                             match load_links_workspace().await {
                                 Ok(cfg) => {
                                     code_root_label.set(format!("Code Dir: {}", cfg.code_dir));
@@ -1225,7 +1319,6 @@ pub fn App() -> Element {
                                         selected_doc_file.set(String::new());
                                         documentation_content.set("No documentation files found under configured documentation.paths.".to_string());
                                     }
-                                    collapsed_dirs.set(all_dir_paths_from_files(&cfg.code_files));
                                     if let Some(first) = cfg.code_files.first() {
                                         selected_code_file.set(first.clone());
                                         match load_code_file(first.clone()).await {
@@ -1237,6 +1330,9 @@ pub fn App() -> Element {
                                         source_code.set("No files found under configured code.dir.".to_string());
                                     }
                                     status.set(format!("Reloaded links config; loading paper from {}", cfg.paper_path));
+                                    if let Ok(resp) = load_links().await {
+                                        links.set(resp.links);
+                                    }
                                     let mut pdf_url = pdf_url;
                                     let mut configured_pdf_path = configured_pdf_path;
                                     let mut status = status;

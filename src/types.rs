@@ -190,26 +190,39 @@ pub struct SentenceExtractionOutput {
     pub col_end: usize,
 }
 
+/// LLM-facing flat anchor — used for both the origin and each discovered link.
+/// All numeric fields are i64 to avoid nullable integer schemas.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
-pub struct DiscoveredCodeLink {
+pub struct AnchorResult {
+    /// "Paper", "Doc", or "Code"
+    pub kind: String,
+    pub display_text: String,
+    pub line_start: i64,
+    pub col_start: i64,
+    pub line_end: i64,
+    pub col_end: i64,
+    /// PDF page number; 0 for non-paper anchors.
+    pub page: i64,
+    /// Path relative to the project root; empty string for paper anchors.
     pub rel_path: String,
-    pub line_start: usize,
-    pub col_start: usize,
-    pub line_end: usize,
-    pub col_end: usize,
-    pub display_snippet: String,
     pub matches: bool,
     pub note: String,
 }
 
-/// Output of a `link_discovery` task.
-/// Embeds `SentenceExtractionOutput` so the app can reuse the same span-resolution path.
+/// One (origin → links) group within a `link_discovery` result.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct LinkGroup {
+    pub origin: AnchorResult,
+    pub links: Vec<AnchorResult>,
+}
+
+/// Output of a `link_discovery` task — one or more (origin → links) groups.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct LinkDiscoveryOutput {
-    pub sentence: SentenceExtractionOutput,
-    pub links: Vec<DiscoveredCodeLink>,
+    pub groups: Vec<LinkGroup>,
 }
 
 /// Sentence location in a PDF (page + token indexes + mirrored plaintext coords).
@@ -237,14 +250,6 @@ pub struct DocAnchor {
     pub display_text: String,
 }
 
-/// The source (non-code) side of a link — either a PDF paper or a text doc.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind")]
-pub enum SourceAnchor {
-    Paper(PaperAnchor),
-    Doc(DocAnchor),
-}
-
 /// Identifies a span within a source code file.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodeAnchor {
@@ -257,22 +262,22 @@ pub struct CodeAnchor {
     pub display_snippet: String,
 }
 
-/// A stored link between a source location (paper or doc) and a code span.
+/// Storage-side anchor — paper, documentation file, or source code.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SourceCodeLink {
-    pub id: u64,
-    pub created_ms: u64,
-    pub source: SourceAnchor,
-    pub code: CodeAnchor,
-    /// Whether the source description and the code actually agree.
-    pub matches: bool,
-    pub note: String,
+#[serde(tag = "kind")]
+pub enum Anchor {
+    Paper(PaperAnchor),
+    Doc(DocAnchor),
+    Code(CodeAnchor),
 }
 
+/// A stored link between any two anchors.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SaveLinkRequest {
-    pub source: SourceAnchor,
-    pub code: CodeAnchor,
+pub struct Link {
+    pub id: u64,
+    pub created_ms: u64,
+    pub a: Anchor,
+    pub b: Anchor,
     pub matches: bool,
     pub note: String,
 }
@@ -284,5 +289,5 @@ pub struct SaveLinkResponse {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QueryLinksResponse {
-    pub links: Vec<SourceCodeLink>,
+    pub links: Vec<Link>,
 }

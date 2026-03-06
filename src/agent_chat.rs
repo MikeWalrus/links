@@ -104,6 +104,39 @@ pub fn event_to_chat_items(event: &AgentEvent, next_id: &mut u64) -> Vec<AgentCh
                 expanded: false,
             });
         }
+        AgentEvent::ContextCompacted {
+            before_items,
+            after_items,
+            dropped_items,
+            before_estimated_tokens,
+            after_estimated_tokens,
+            trigger_input_tokens,
+            cached_input_tokens,
+            reason,
+        } => {
+            let summary = format!(
+                "{} -> {} est. tokens (dropped {} items)",
+                before_estimated_tokens, after_estimated_tokens, dropped_items
+            );
+            let raw = format!(
+                "reason: {reason}\nitems: {before_items} -> {after_items}\nestimated tokens: {before_estimated_tokens} -> {after_estimated_tokens}\ntrigger input tokens: {}\ncached input tokens: {}",
+                trigger_input_tokens
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "n/a".to_string()),
+                cached_input_tokens
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "n/a".to_string())
+            );
+            items.push(AgentChatItem {
+                id: take_next_id(next_id),
+                role: "network".to_string(),
+                title: "↻".to_string(),
+                summary,
+                raw,
+                payload: None,
+                expanded: false,
+            });
+        }
         // ModelOutputItem is per-streaming-chunk noise — omit
         AgentEvent::ModelOutputItem { .. } => {}
         AgentEvent::Response {
@@ -153,8 +186,11 @@ pub fn format_spans_summary(spans: &[AgentHighlightSpan]) -> String {
 
 fn payload_summary(payload: &str) -> String {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
-        // Response: extract token usage
-        if let Some(usage) = v.get("usage") {
+        // Response: extract token usage (top-level or nested in envelope)
+        if let Some(usage) = v
+            .get("usage")
+            .or_else(|| v.get("response").and_then(|r| r.get("usage")))
+        {
             let inp = usage
                 .get("input_tokens")
                 .or_else(|| usage.get("prompt_tokens"))
@@ -166,10 +202,39 @@ fn payload_summary(payload: &str) -> String {
             if let (Some(i), Some(o)) = (inp, out) {
                 return format!("{i} in · {o} out tokens");
             }
+            let cached = usage
+                .get("cached_tokens")
+                .or_else(|| {
+                    usage
+                        .get("input_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                })
+                .and_then(|v| v.as_u64());
+            if let Some(i) = inp {
+                if let Some(c) = cached {
+                    return format!("{i} in · cached {c}");
+                }
+                return format!("{i} in");
+            }
+        }
+        if let Some(ctx) = v.get("context") {
+            let est = ctx
+                .get("request_estimated_input_tokens")
+                .or_else(|| ctx.get("estimated_input_tokens"))
+                .and_then(|v| v.as_u64());
+            let budget = ctx.get("input_budget_tokens").and_then(|v| v.as_u64());
+            if let (Some(e), Some(b)) = (est, budget) {
+                return format!("ctx {e}/{b} est tokens");
+            }
         }
         // Request: count messages
         if let Some(msgs) = v.get("messages").and_then(|m| m.as_array()) {
             return format!("{} messages", msgs.len());
+        }
+        if let Some(req) = v.get("request") {
+            if let Some(input) = req.get("input").and_then(|m| m.as_array()) {
+                return format!("{} input items", input.len());
+            }
         }
     }
     format!("{} bytes", payload.len())
@@ -188,10 +253,7 @@ fn first_line_with_count(text: &str) -> String {
 
 /// Flatten and truncate JSON to a single line for inline display.
 fn compact_json(json: &str, max_chars: usize) -> String {
-    let flat: String = json
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let flat: String = json.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() > max_chars {
         let truncated: String = flat.chars().take(max_chars).collect();
         format!("{truncated}…")

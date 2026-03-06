@@ -93,7 +93,10 @@ impl ShellTool {
             });
         }
         let (program, extra_args) = if command.args.is_empty() && command.program.contains(' ') {
-            ("bash".to_string(), vec!["-c".to_string(), command.program.clone()])
+            (
+                "bash".to_string(),
+                vec!["-c".to_string(), command.program.clone()],
+            )
         } else {
             (command.program.clone(), command.args.clone())
         };

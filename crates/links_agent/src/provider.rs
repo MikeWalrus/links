@@ -61,6 +61,75 @@ fn build_request_body(
     .unwrap_or(Value::Null)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const RATE_LIMIT_MAX_ATTEMPTS: usize = 5;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<f64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| *v > 0.0)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_try_again_hint_secs(body_text: &str) -> Option<f64> {
+    let lower = body_text.to_lowercase();
+    let marker = "try again in ";
+    let start = lower.find(marker)?;
+    let suffix = &lower[start + marker.len()..];
+    let num: String = suffix
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if num.is_empty() {
+        return None;
+    }
+    num.parse::<f64>().ok().filter(|v| *v > 0.0)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn retry_jitter_ms(attempt: usize) -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let base = nanos % 250;
+    let scaled = (attempt as u64).saturating_mul(50).min(500);
+    base.saturating_add(scaled)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compute_rate_limit_delay(
+    retry_after_secs: Option<f64>,
+    body_text: &str,
+    attempt: usize,
+) -> Duration {
+    let hint_secs = parse_try_again_hint_secs(body_text);
+    let fallback_secs = (1_u64 << (attempt.saturating_sub(1).min(5))) as f64;
+    let secs = retry_after_secs
+        .or(hint_secs)
+        .unwrap_or(fallback_secs)
+        .max(0.5);
+    let capped = secs.min(60.0);
+    let jitter_ms = retry_jitter_ms(attempt);
+    Duration::from_secs_f64(capped).saturating_add(Duration::from_millis(jitter_ms))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_retryable_rate_limit(status: reqwest::StatusCode, body_text: &str) -> bool {
+    if status != reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return false;
+    }
+    let lower = body_text.to_lowercase();
+    lower.contains("rate_limit_exceeded")
+        || lower.contains("\"type\":\"tokens\"")
+        || lower.contains("\"type\": \"tokens\"")
+        || lower.contains("tokens per min")
+}
+
 #[derive(Clone, Debug)]
 pub struct ModelRequest {
     pub model: String,
@@ -185,24 +254,37 @@ impl ModelProvider for OpenAIProvider {
             .build()
             .map_err(|e| format!("failed to build http client: {e}"))?;
 
-        let resp = client
-            .post(&self.endpoint)
-            .bearer_auth(&self.api_key)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .json(&body)
-            .send()
-            .map_err(|e| format!("openai request failed: {e}"))?;
+        let mut response_json: Option<Value> = None;
+        for attempt in 1..=RATE_LIMIT_MAX_ATTEMPTS {
+            let resp = client
+                .post(&self.endpoint)
+                .bearer_auth(&self.api_key)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .json(&body)
+                .send()
+                .map_err(|e| format!("openai request failed: {e}"))?;
 
-        if !resp.status().is_success() {
+            if resp.status().is_success() {
+                let parsed: Value = resp
+                    .json()
+                    .map_err(|e| format!("invalid openai response json: {e}"))?;
+                response_json = Some(parsed);
+                break;
+            }
+
             let status = resp.status();
+            let retry_after_secs = parse_retry_after_secs(resp.headers());
             let text = resp.text().unwrap_or_default();
+            if is_retryable_rate_limit(status, &text) && attempt < RATE_LIMIT_MAX_ATTEMPTS {
+                let delay = compute_rate_limit_delay(retry_after_secs, &text, attempt);
+                std::thread::sleep(delay);
+                continue;
+            }
             return Err(format!("openai error {status}: {text}"));
         }
-
-        let response_json: Value = resp
-            .json()
-            .map_err(|e| format!("invalid openai response json: {e}"))?;
+        let response_json =
+            response_json.ok_or_else(|| "openai request failed after retries".to_string())?;
 
         let mut output_text = None;
         let mut tool_calls = Vec::new();
@@ -288,24 +370,37 @@ impl ModelProvider for OpenRouterProvider {
             .build()
             .map_err(|e| format!("failed to build http client: {e}"))?;
 
-        let resp = client
-            .post(&self.endpoint)
-            .bearer_auth(&self.api_key)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .json(&body)
-            .send()
-            .map_err(|e| format!("openrouter request failed: {e}"))?;
+        let mut response_json: Option<Value> = None;
+        for attempt in 1..=RATE_LIMIT_MAX_ATTEMPTS {
+            let resp = client
+                .post(&self.endpoint)
+                .bearer_auth(&self.api_key)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .json(&body)
+                .send()
+                .map_err(|e| format!("openrouter request failed: {e}"))?;
 
-        if !resp.status().is_success() {
+            if resp.status().is_success() {
+                let parsed: Value = resp
+                    .json()
+                    .map_err(|e| format!("invalid openrouter response json: {e}"))?;
+                response_json = Some(parsed);
+                break;
+            }
+
             let status = resp.status();
+            let retry_after_secs = parse_retry_after_secs(resp.headers());
             let text = resp.text().unwrap_or_default();
+            if is_retryable_rate_limit(status, &text) && attempt < RATE_LIMIT_MAX_ATTEMPTS {
+                let delay = compute_rate_limit_delay(retry_after_secs, &text, attempt);
+                std::thread::sleep(delay);
+                continue;
+            }
             return Err(format!("openrouter error {status}: {text}"));
         }
-
-        let response_json: Value = resp
-            .json()
-            .map_err(|e| format!("invalid openrouter response json: {e}"))?;
+        let response_json =
+            response_json.ok_or_else(|| "openrouter request failed after retries".to_string())?;
 
         let mut output_text = None;
         let mut tool_calls = Vec::new();
@@ -539,16 +634,13 @@ impl BasicAuthProvider {
     /// Reads `LM_USERNAME` and `LM_PASSWORD` from the environment.
     /// `username_override` takes precedence over `LM_USERNAME`.
     /// `endpoint` is required when using basic auth (no sensible default).
-    pub fn from_env(
-        username_override: Option<&str>,
-        endpoint: &str,
-    ) -> Result<Self, String> {
+    pub fn from_env(username_override: Option<&str>, endpoint: &str) -> Result<Self, String> {
         let username = username_override
             .map(|s| s.to_string())
             .or_else(|| std::env::var("LM_USERNAME").ok())
             .unwrap_or_default();
-        let password = std::env::var("LM_PASSWORD")
-            .map_err(|_| "LM_PASSWORD is not set".to_string())?;
+        let password =
+            std::env::var("LM_PASSWORD").map_err(|_| "LM_PASSWORD is not set".to_string())?;
         Ok(Self::new(username, password, endpoint))
     }
 }
