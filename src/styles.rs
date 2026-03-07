@@ -267,6 +267,9 @@ pub const APP_CSS: &str = r#"
     opacity: 0;
     pointer-events: none;
   }
+  .link-char-highlight.spline-hover {
+    filter: brightness(1.6) saturate(1.4);
+  }
   .debug-section-title {
     font-size: 12px;
     margin: 0.5rem 0 0.35rem 0;

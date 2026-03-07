@@ -655,26 +655,28 @@ function applyLinkPdfCharHighlightsToPage(page, precomputed) {
 
   // Collect per-link ranges for this page
   const linkRanges = precomputed
-    .map(h => ({ link_id: h.link_id, range: h.charRanges.find(r => r.page === page) }))
+    .map(h => ({ link_id: h.link_id, color: h.color, range: h.charRanges.find(r => r.page === page) }))
     .filter(x => x.range);
   if (linkRanges.length === 0) return;
 
-  // Render visual highlights as union across all links — one div per char, neutral color,
-  // so stacking multiple links on the same anchor doesn't saturate to solid.
-  const allRanges = linkRanges.map(x => x.range);
-  for (const box of boxes) {
-    if (!allRanges.some(r => box.end > r.start && box.start < r.end)) continue;
-    const el = document.createElement("div");
-    el.className = "link-char-highlight";
-    el.style.left = `${box.x}px`;
-    el.style.top = `${box.y}px`;
-    el.style.width = `${Math.max(1, box.width)}px`;
-    el.style.height = `${Math.max(1, box.height)}px`;
-    layer.appendChild(el);
+  // Render per-link char highlights so hover can identify them by link ID.
+  for (const { link_id, color, range } of linkRanges) {
+    for (const box of boxes) {
+      if (box.end <= range.start || box.start >= range.end) continue;
+      const el = document.createElement("div");
+      el.className = "link-char-highlight";
+      el.dataset.linkId = String(link_id);
+      el.style.left = `${box.x}px`;
+      el.style.top = `${box.y}px`;
+      el.style.width = `${Math.max(1, box.width)}px`;
+      el.style.height = `${Math.max(1, box.height)}px`;
+      el.style.background = colorWithAlpha(color, 0.28);
+      layer.appendChild(el);
+    }
   }
 
   // Add per-link invisible anchors for spline endpoint positioning
-  for (const { link_id, range } of linkRanges) {
+  for (const { link_id, color, range } of linkRanges) {
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     let hasBoxes = false;
     for (const box of boxes) {
@@ -689,6 +691,7 @@ function applyLinkPdfCharHighlightsToPage(page, precomputed) {
       const anchor = document.createElement("div");
       anchor.className = "link-char-anchor";
       anchor.dataset.linkId = String(link_id);
+      anchor.dataset.color = color || '';
       anchor.style.left = `${minX}px`;
       anchor.style.top = `${minY}px`;
       anchor.style.width = `${maxX - minX}px`;
@@ -1121,6 +1124,22 @@ export function setupSplineTooltip(overlayId, tooltipId) {
 
   let activeGroup = null;
 
+  function highlightPdfAnchors(linkIds, on) {
+    if (!Array.isArray(linkIds) || linkIds.length === 0) return;
+    const pdfRoot = document.getElementById('pdf-root');
+    for (const id of linkIds) {
+      pdfRoot?.querySelectorAll(`.link-char-highlight[data-link-id="${id}"]`).forEach(el => {
+        el.classList.toggle('spline-hover', on);
+      });
+    }
+    if (on && pdfRoot) {
+      const first = pdfRoot.querySelector(`.link-char-highlight[data-link-id="${linkIds[0]}"]`);
+      if (first && !isElementVisibleInContainer(pdfRoot, first)) {
+        scrollIntoContainer(pdfRoot, first, alignFromTargetPosition(pdfRoot, first));
+      }
+    }
+  }
+
   function highlightGroup(g, on) {
     if (!g) return;
     const visPath = g.querySelector('path');
@@ -1244,7 +1263,11 @@ export function setupSplineTooltip(overlayId, tooltipId) {
   overlay.addEventListener('mouseover', (e) => {
     const g = e.target.closest?.('g[data-links-json]');
     if (g === activeGroup) return;
-    highlightGroup(activeGroup, false);
+    if (activeGroup) {
+      highlightGroup(activeGroup, false);
+      const prevLinks = (() => { try { return JSON.parse(activeGroup.dataset.linksJson || '[]'); } catch { return []; } })();
+      highlightPdfAnchors(prevLinks.map(l => l.id).filter(Boolean), false);
+    }
     activeGroup = g;
     if (!g) { tooltip.style.display = 'none'; return; }
     highlightGroup(g, true);
@@ -1275,6 +1298,7 @@ export function setupSplineTooltip(overlayId, tooltipId) {
     }
     tooltip.innerHTML = html;
     tooltip.style.display = 'block';
+    highlightPdfAnchors(links.map(l => l.id).filter(Boolean), true);
   });
 
   overlay.addEventListener('mousemove', (e) => {
@@ -1294,6 +1318,8 @@ export function setupSplineTooltip(overlayId, tooltipId) {
     const to = e.relatedTarget?.closest?.('g[data-links-json]');
     if (to !== activeGroup) {
       highlightGroup(activeGroup, false);
+      const prevLinks = (() => { try { return JSON.parse(activeGroup?.dataset.linksJson || '[]'); } catch { return []; } })();
+      highlightPdfAnchors(prevLinks.map(l => l.id).filter(Boolean), false);
       activeGroup = null;
       tooltip.style.display = 'none';
     }
