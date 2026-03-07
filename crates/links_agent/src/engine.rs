@@ -187,6 +187,26 @@ impl AgentContext {
         })
     }
 
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({ "items": self.items })
+    }
+
+    pub fn from_json(v: &Value) -> Self {
+        let items: Vec<Value> = v["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let total_chars = items.iter().map(item_char_len).sum();
+        Self {
+            max_chars: 0,
+            items,
+            total_chars,
+            chars_per_token_estimate: 4.0,
+            last_usage_input_tokens: None,
+            last_usage_cached_tokens: None,
+        }
+    }
+
     fn trim_to_budget(&mut self) {
         if self.max_chars == 0 {
             return;

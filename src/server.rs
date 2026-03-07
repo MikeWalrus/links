@@ -543,8 +543,32 @@ fn validate_sentence_quality(
 }
 
 #[cfg(feature = "server")]
+fn load_agent_context_from_disk() -> AgentContext {
+    let cfg = load_result_paths();
+    let path = std::path::PathBuf::from(&cfg.base_dir).join("agent_context.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return AgentContext::new(0);
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return AgentContext::new(0);
+    };
+    AgentContext::from_json(&v)
+}
+
+#[cfg(feature = "server")]
+fn save_agent_context_to_disk(context: &AgentContext) {
+    let cfg = load_result_paths();
+    let dir = std::path::PathBuf::from(&cfg.base_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("agent_context.json");
+    if let Ok(json) = serde_json::to_vec_pretty(&context.to_json()) {
+        let _ = std::fs::write(&path, json);
+    }
+}
+
+#[cfg(feature = "server")]
 static AGENT_CONTEXT: once_cell::sync::Lazy<Mutex<AgentContext>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(AgentContext::new(0)));
+    once_cell::sync::Lazy::new(|| Mutex::new(load_agent_context_from_disk()));
 
 #[cfg(feature = "server")]
 #[derive(Default)]
@@ -821,6 +845,9 @@ pub async fn start_agent_task(
                 }
             });
 
+            save_agent_context_to_disk(&context);
+            drop(context);
+
             if let Ok(mut sessions) = AGENT_SESSIONS.lock() {
                 if let Some(state) = sessions.get_mut(&session_id_for_task) {
                     match result {
@@ -904,6 +931,7 @@ pub async fn reload_backend_state() -> Result<(), ServerFnError> {
                 .lock()
                 .map_err(|_| ServerFnError::new("agent context lock poisoned"))?;
             context.replace_items(Vec::new());
+            save_agent_context_to_disk(&context);
         }
         {
             let mut sessions = AGENT_SESSIONS
