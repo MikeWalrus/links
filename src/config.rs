@@ -162,7 +162,7 @@ pub fn build_sandbox_paths() -> Result<Vec<PathBuf>, ServerFnError> {
     }
 
     let results_base = resolve_or_create_base_dir(&cfg_path, &cfg.results.base_dir)?;
-    push_unique(results_base);
+    push_unique(results_base.join(&cfg.results.text_filename));
 
     Ok(paths)
 }

@@ -30,4 +30,12 @@ pub trait TaskDefinition: Send + Sync {
     fn result_tool_name(&self) -> Option<&str> {
         None
     }
+    fn execute_function_tool(
+        &self,
+        _name: &str,
+        _arguments: &Value,
+        _input: &TaskInput,
+    ) -> Result<Option<Value>, String> {
+        Ok(None)
+    }
 }

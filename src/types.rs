@@ -225,6 +225,63 @@ pub struct LinkDiscoveryOutput {
     pub groups: Vec<LinkGroup>,
 }
 
+/// Proposal op from the model; frontend/user decides whether to apply.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct LinkProposal {
+    /// "add", "update", or "delete"
+    pub action: String,
+    /// Required for update/delete.
+    pub link_id: Option<u64>,
+    /// Required for add; optional for update.
+    pub origin: Option<AnchorResult>,
+    /// Required for add; optional for update.
+    pub target: Option<AnchorResult>,
+    /// Required for add; optional for update.
+    pub matches: Option<bool>,
+    /// Required for add; optional for update.
+    pub note: Option<String>,
+    /// Short rationale for the proposal.
+    pub rationale: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct LinkProposalOutput {
+    pub proposals: Vec<LinkProposal>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApplyLinkProposalsRequest {
+    pub proposals: Vec<LinkProposal>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApplyLinkProposalsResponse {
+    pub added: usize,
+    pub updated: usize,
+    pub deleted: usize,
+    pub total_links: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoredProposalSet {
+    pub request_id: u64,
+    pub updated_ms: u64,
+    pub proposals: Vec<LinkProposal>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SaveProposalSetRequest {
+    pub request_id: u64,
+    pub proposals: Vec<LinkProposal>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LoadProposalSetsResponse {
+    pub sets: Vec<StoredProposalSet>,
+}
+
 /// Sentence location in a PDF (page + token indexes + mirrored plaintext coords).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PaperAnchor {
@@ -290,4 +347,34 @@ pub struct SaveLinkResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QueryLinksResponse {
     pub links: Vec<Link>,
+}
+
+/// Flexible link-query arguments for agent-side read-only link inspection.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct QueryLinksRequest {
+    /// Exact link id.
+    pub id: Option<u64>,
+    /// Anchor page filter (Paper anchors only).
+    pub page: Option<u32>,
+    /// Anchor rel_path filter (Code/Doc anchors only).
+    pub rel_path: Option<String>,
+    /// Match status filter.
+    pub matches: Option<bool>,
+    /// Case-insensitive substring against link note.
+    pub note_contains: Option<String>,
+    /// Max number of links to return. Defaults to 200, capped at 1000.
+    pub limit: Option<usize>,
+    /// Anchor kind filter: "Paper", "Code", or "Doc".
+    pub kind: Option<String>,
+    /// Anchor span start line.
+    pub line_start: Option<usize>,
+    /// Anchor span start column.
+    pub col_start: Option<usize>,
+    /// Anchor span end line.
+    pub line_end: Option<usize>,
+    /// Anchor span end column.
+    pub col_end: Option<usize>,
+    /// If true, span filter uses overlap; otherwise exact span equality.
+    pub overlap: Option<bool>,
 }

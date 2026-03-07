@@ -14,5 +14,10 @@ index_filename = "paper.index.json"
 
 [agent]
 provider = "openai"
-model = "gpt-5-nano-2025-08-07"
-# openai_api_base = "https://api.openai.com/v1/responses"
+#model = "gpt-5-nano-2025-08-07"
+model = "gpt-5.1-codex-mini"
+openai_api_base = "https://api.openai.com/v1/responses"
+# provider = "basic_auth"
+# model = "unsloth_Qwen3.5-35B-A3B-GGUF_Qwen3.5-35B-A3B-Q4_K_M"
+# openai_api_base = "http://128.105.102.153:44354/v1/responses"
+# basic_auth_username = "ollama_user"

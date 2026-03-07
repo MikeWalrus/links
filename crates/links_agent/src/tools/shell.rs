@@ -259,7 +259,12 @@ fn truncate_text(text: String, max_chars: usize) -> String {
     if max_chars == 0 || text.len() <= max_chars {
         return text;
     }
-    let mut truncated = text[..max_chars].to_string();
+    let byte_end = text
+        .char_indices()
+        .nth(max_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let mut truncated = text[..byte_end].to_string();
     truncated.push_str(MAX_TOOL_OUTPUT_NOTICE);
     truncated
 }

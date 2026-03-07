@@ -20,10 +20,10 @@ use crate::js_bridge::{
     js_set_debug_mode, js_set_highlighted_token_indexes, js_set_link_pdf_char_highlights,
     js_setup_spline_tooltip,
 };
-use crate::paper_code_links::{load_links, save_link};
+use crate::paper_code_links::{load_links, load_proposal_sets, save_proposal_set};
 use crate::server::{
-    load_code_file, load_documentation_file, load_links_workspace, load_paper_bytes_for_path,
-    reload_backend_state, start_agent_task, write_results_files,
+    apply_link_proposals, load_code_file, load_documentation_file, load_links_workspace,
+    load_paper_bytes_for_path, reload_backend_state, start_agent_task, write_results_files,
 };
 use crate::styles::APP_CSS;
 use crate::text::{
@@ -32,8 +32,9 @@ use crate::text::{
 };
 use crate::types::{
     AgentChatItem, AgentEventsResponse, AgentHighlightSpan, AgentLogEntry, AgentRequest,
-    AgentRequestStatus, AgentServerRequest, Anchor, ClickPayload, Link, LinkDiscoveryOutput,
-    PageSentenceModel, SelectionLineColumns, SentenceExtractionOutput,
+    AgentRequestStatus, AgentServerRequest, Anchor, ApplyLinkProposalsRequest, ClickPayload, Link,
+    LinkProposal, LinkProposalOutput, LoadProposalSetsResponse, PageSentenceModel,
+    SaveProposalSetRequest, SelectionLineColumns, SentenceExtractionOutput,
 };
 use crate::util::{js_error_message, language_for_path, now_ms, short_path_label};
 
@@ -219,14 +220,27 @@ pub fn App() -> Element {
     let selected_code_file = use_signal(String::new);
     let sentence_models = use_signal(|| HashMap::<u32, PageSentenceModel>::new());
     let active_sentence = use_signal(|| HashMap::<u32, usize>::new());
-    let status = use_signal(|| "Load a paper and click text to discover links.".to_string());
+    let mut status = use_signal(|| "Load a paper and click text to discover links.".to_string());
     let selected_sentence = use_signal(String::new);
     let selection_instruction = use_signal(String::new);
+    let mut sentence_popup_open = use_signal(|| false);
+    let sentence_popup_page = use_signal(|| 0_u32);
+    let sentence_popup_line_start = use_signal(|| 1_usize);
+    let sentence_popup_col_start = use_signal(|| 1_usize);
+    let sentence_popup_line_end = use_signal(|| 1_usize);
+    let sentence_popup_col_end = use_signal(|| 1_usize);
+    let mut active_proposal_request_id = use_signal(|| None::<u64>);
+    let mut popup_action = use_signal(|| "discover".to_string());
+    let mut custom_instruction = use_signal(String::new);
+    let proposal_items_by_request = use_signal(HashMap::<u64, Vec<LinkProposal>>::new);
+    let mut selected_proposal_indexes_by_request =
+        use_signal(HashMap::<u64, BTreeSet<usize>>::new);
+    let mut proposal_apply_status_by_request = use_signal(HashMap::<u64, String>::new);
     let mut selected_task = use_signal(|| "link_discovery".to_string());
-    let agent_requests = use_signal(Vec::<AgentRequest>::new);
-    let next_agent_request_id = use_signal(|| 1_u64);
-    let agent_log = use_signal(Vec::<AgentLogEntry>::new);
-    let next_log_id = use_signal(|| 1_u64);
+    let mut agent_requests = use_signal(Vec::<AgentRequest>::new);
+    let mut next_agent_request_id = use_signal(|| 1_u64);
+    let mut agent_log = use_signal(Vec::<AgentLogEntry>::new);
+    let mut next_log_id = use_signal(|| 1_u64);
     let mut agent_session_id = use_signal(String::new);
     let mut agent_chat_items = use_signal(Vec::<AgentChatItem>::new);
     let mut next_chat_id = use_signal(|| 1_u64);
@@ -237,7 +251,7 @@ pub fn App() -> Element {
     let agent_detail_title = use_signal(String::new);
     let agent_detail_content = use_signal(String::new);
     let chat_filter = use_signal(|| "all".to_string());
-    let pending_tasks = use_signal(Vec::<QueuedAgentTask>::new);
+    let mut pending_tasks = use_signal(Vec::<QueuedAgentTask>::new);
     let last_rendered_pdf_url = use_signal(String::new);
     let active_pdf_render_job = use_signal(|| 0_u64);
     let results_status = use_signal(String::new);
@@ -284,6 +298,47 @@ pub fn App() -> Element {
             spawn_local(async move {
                 if let Ok(resp) = load_links().await {
                     links.set(resp.links);
+                }
+            });
+        });
+    }
+
+    {
+        let mut proposal_items_by_request = proposal_items_by_request;
+        let mut selected_proposal_indexes_by_request = selected_proposal_indexes_by_request;
+        let mut proposal_apply_status_by_request = proposal_apply_status_by_request;
+        let mut active_proposal_request_id = active_proposal_request_id;
+        use_effect(move || {
+            spawn_local(async move {
+                if let Ok(LoadProposalSetsResponse { sets }) = load_proposal_sets().await {
+                    let non_empty_sets: Vec<_> =
+                        sets.into_iter().filter(|s| !s.proposals.is_empty()).collect();
+                    if non_empty_sets.is_empty() {
+                        return;
+                    }
+                    let mut items = HashMap::<u64, Vec<LinkProposal>>::new();
+                    let mut selected = HashMap::<u64, BTreeSet<usize>>::new();
+                    let mut status_map = HashMap::<u64, String>::new();
+                    for set in non_empty_sets.iter() {
+                        items.insert(set.request_id, set.proposals.clone());
+                        let mut selected_set = BTreeSet::new();
+                        for i in 0..set.proposals.len() {
+                            selected_set.insert(i);
+                        }
+                        selected.insert(set.request_id, selected_set);
+                        status_map.insert(
+                            set.request_id,
+                            format!(
+                                "Loaded {} persisted proposal(s).",
+                                set.proposals.len()
+                            ),
+                        );
+                    }
+                    let latest_request_id = non_empty_sets.first().map(|s| s.request_id);
+                    proposal_items_by_request.set(items);
+                    selected_proposal_indexes_by_request.set(selected);
+                    proposal_apply_status_by_request.set(status_map);
+                    active_proposal_request_id.set(latest_request_id);
                 }
             });
         });
@@ -376,6 +431,7 @@ pub fn App() -> Element {
         let mut agent_log = agent_log;
         let mut next_log_id = next_log_id;
         let mut agent_requests = agent_requests;
+        let mut active_proposal_request_id = active_proposal_request_id;
         let status = status;
 
         Rc::new(RefCell::new(move |task: QueuedAgentTask| {
@@ -419,6 +475,7 @@ pub fn App() -> Element {
             agent_status.set("Starting agent...".to_string());
             active_request_id.set(Some(task.req_id));
             agent_session_id.set(String::new());
+            active_proposal_request_id.set(None);
 
             let mut status_for_task = status;
             let mut agent_requests_for_task = agent_requests;
@@ -476,7 +533,6 @@ pub fn App() -> Element {
     };
 
     let start_task_for_ws = start_task.clone();
-    let start_task_for_click = start_task.clone();
 
     {
         let agent_session_id = agent_session_id;
@@ -485,6 +541,11 @@ pub fn App() -> Element {
         let mut next_chat_id = next_chat_id;
         let mut agent_done = agent_done;
         let mut agent_requests = agent_requests;
+        let mut proposal_items_by_request = proposal_items_by_request;
+        let mut selected_proposal_indexes_by_request = selected_proposal_indexes_by_request;
+        let mut sentence_popup_open = sentence_popup_open;
+        let mut proposal_apply_status_by_request = proposal_apply_status_by_request;
+        let mut active_proposal_request_id = active_proposal_request_id;
         let active_request_id = active_request_id;
         let mut agent_status = agent_status;
         let mut websocket_handle = websocket_handle;
@@ -636,20 +697,52 @@ pub fn App() -> Element {
                                     }
                                 } else if req.task_type == "link_discovery" {
                                     if let Ok(out) =
-                                        serde_json::from_str::<LinkDiscoveryOutput>(output_text)
+                                        serde_json::from_str::<LinkProposalOutput>(output_text)
                                     {
-                                        links_count =
-                                            out.groups.iter().map(|g| g.links.len()).sum();
-                                        for group in &out.groups {
-                                            if group.origin.kind != "Paper" {
+                                        let req_id_for_set = req_id;
+                                        let proposals = out.proposals.clone();
+                                        let mut by_request =
+                                            proposal_items_by_request.read().clone();
+                                        by_request.insert(req_id_for_set, proposals.clone());
+                                        proposal_items_by_request.set(by_request);
+                                        let mut selected = BTreeSet::new();
+                                        for i in 0..proposals.len() {
+                                            selected.insert(i);
+                                        }
+                                        let mut selected_map =
+                                            selected_proposal_indexes_by_request.read().clone();
+                                        selected_map.insert(req_id_for_set, selected);
+                                        selected_proposal_indexes_by_request.set(selected_map);
+                                        sentence_popup_open.set(true);
+                                        active_proposal_request_id.set(Some(req_id_for_set));
+                                        let mut status_map =
+                                            proposal_apply_status_by_request.read().clone();
+                                        status_map.insert(req_id_for_set, format!(
+                                            "Received {} proposal(s) from agent.",
+                                            proposals.len()
+                                        ));
+                                        proposal_apply_status_by_request.set(status_map);
+                                        spawn_local(async move {
+                                            let _ = save_proposal_set(SaveProposalSetRequest {
+                                                request_id: req_id_for_set,
+                                                proposals,
+                                            })
+                                            .await;
+                                        });
+                                        links_count = out.proposals.len();
+                                        for proposal in &out.proposals {
+                                            let Some(origin) = proposal.origin.as_ref() else {
+                                                continue;
+                                            };
+                                            if origin.kind != "Paper" {
                                                 continue;
                                             }
                                             let spans = js_resolve_agent_selection_to_highlights(
-                                                group.origin.line_start.max(0) as usize,
-                                                group.origin.col_start.max(0) as usize,
-                                                group.origin.line_end.max(0) as usize,
-                                                group.origin.col_end.max(0) as usize,
-                                                group.origin.display_text.clone(),
+                                                origin.line_start.max(0) as usize,
+                                                origin.col_start.max(0) as usize,
+                                                origin.line_end.max(0) as usize,
+                                                origin.col_end.max(0) as usize,
+                                                origin.display_text.clone(),
                                             )
                                             .ok()
                                             .and_then(|v| {
@@ -677,15 +770,6 @@ pub fn App() -> Element {
                                                 );
                                             }
                                             resolved_spans.extend(spans);
-                                        }
-                                        if links_count > 0 {
-                                            spawn_local(async move {
-                                                if let Ok(_) = save_link(out).await {
-                                                    if let Ok(resp) = load_links().await {
-                                                        links.set(resp.links);
-                                                    }
-                                                }
-                                            });
                                         }
                                     }
                                 }
@@ -811,24 +895,16 @@ pub fn App() -> Element {
         let mut status = status;
         let mut selected_sentence = selected_sentence;
         let mut selection_instruction = selection_instruction;
-        let selected_task = selected_task;
-        let mut agent_requests = agent_requests;
-        let mut next_agent_request_id = next_agent_request_id;
-        let mut agent_log = agent_log;
-        let mut next_log_id = next_log_id;
-        let mut agent_session_id = agent_session_id;
-        let mut agent_chat_items = agent_chat_items;
-        let mut next_chat_id = next_chat_id;
-        let mut agent_events_index = agent_events_index;
-        let mut agent_done = agent_done;
-        let mut active_request_id = active_request_id;
-        let mut agent_status = agent_status;
-        let mut pending_tasks = pending_tasks;
-        let start_task = start_task_for_click.clone();
-        let start_task = start_task.clone();
+        let mut sentence_popup_open = sentence_popup_open;
+        let mut sentence_popup_page = sentence_popup_page;
+        let mut sentence_popup_line_start = sentence_popup_line_start;
+        let mut sentence_popup_col_start = sentence_popup_col_start;
+        let mut sentence_popup_line_end = sentence_popup_line_end;
+        let mut sentence_popup_col_end = sentence_popup_col_end;
+        let mut custom_instruction = custom_instruction;
+        let mut popup_action = popup_action;
 
         Rc::new(RefCell::new(move || {
-            let start_task = start_task.clone();
             Closure::<dyn FnMut(wasm_bindgen::JsValue)>::new(move |value: wasm_bindgen::JsValue| {
                 let payload: ClickPayload = match serde_wasm_bindgen::from_value(value) {
                     Ok(v) => v,
@@ -887,89 +963,25 @@ pub fn App() -> Element {
                         } else {
                             (1, 1, 1, 1)
                         };
-                    let req_task = selected_task.read().clone();
                     let origin_ref = format!("Page: {}", payload.page);
                     let instruction = build_selection_instruction(
-                        &req_task,
+                        "link_discovery",
                         "Paper",
                         &origin_ref,
                         selection_coords.as_ref(),
                         &sentence_text,
                     );
                     selection_instruction.set(instruction.clone());
-
-                    let req_id = *next_agent_request_id.read();
-                    let created_ms = now_ms();
-                    next_agent_request_id.set(req_id.saturating_add(1));
-                    {
-                        let mut reqs = agent_requests.write();
-                        for req in reqs.iter_mut() {
-                            req.expanded = false;
-                        }
-                        reqs.insert(
-                            0,
-                            AgentRequest {
-                                id: req_id,
-                                status: AgentRequestStatus::Pending,
-                                task_type: req_task.clone(),
-                                created_ms,
-                                completed_ms: None,
-                                selection_text: sentence_text.clone(),
-                                line_start,
-                                col_start,
-                                line_end,
-                                col_end,
-                                instruction: instruction.clone(),
-                                system_prompt: String::new(),
-                                model: model_for_task(&req_task),
-                                response: "Waiting for agent response...".to_string(),
-                                context_snapshot: String::new(),
-                                shell_outputs: Vec::new(),
-                                error: None,
-                                resolved_spans: Vec::new(),
-                                links_count: 0,
-                                expanded: true,
-                            },
-                        );
-                    }
-
-                    let task = QueuedAgentTask {
-                        req_id,
-                        req_task: req_task.clone(),
-                        instruction: instruction.clone(),
-                        sentence_text: sentence_text.clone(),
-                        line_start,
-                        col_start,
-                        line_end,
-                        col_end,
-                    };
-
-                    if active_request_id.read().is_some() && !*agent_done.read() {
-                        let mut queue = pending_tasks.write();
-                        queue.push(task.clone());
-                        let queued_count = queue.len();
-                        let log_id = *next_log_id.read();
-                        next_log_id.set(log_id.saturating_add(1));
-                        let body = format!(
-                        "task_type={req_task}\nmodel={}\nselection=\"{}\"\nline_start={line_start} col_start={col_start}\nline_end={line_end} col_end={col_end}\n\nInstruction:\n{instruction}",
-                        model_for_task(&req_task),
-                        sentence_text
-                    );
-                        agent_log.write().push(crate::types::AgentLogEntry {
-                            id: log_id,
-                            created_ms: now_ms(),
-                            title: format!("Request #{req_id} queued"),
-                            body,
-                        });
-                        status.set(format!(
-                            "Queued request #{req_id} ({} pending)",
-                            queued_count
-                        ));
-                    } else {
-                        start_task.borrow_mut()(task);
-                    }
+                    sentence_popup_page.set(payload.page);
+                    sentence_popup_line_start.set(line_start);
+                    sentence_popup_col_start.set(col_start);
+                    sentence_popup_line_end.set(line_end);
+                    sentence_popup_col_end.set(col_end);
+                    popup_action.set("discover".to_string());
+                    custom_instruction.set(String::new());
+                    sentence_popup_open.set(true);
                     status.set(format!(
-                        "Highlighted sentence {} on page {}",
+                        "Highlighted sentence {} on page {}. Choose an action in the popup.",
                         idx + 1,
                         payload.page
                     ));
@@ -1178,6 +1190,24 @@ pub fn App() -> Element {
     });
     let detail_title = agent_detail_title.read().clone();
     let detail_content = agent_detail_content.read().clone();
+    let popup_open = *sentence_popup_open.read();
+    let popup_request_id = *active_proposal_request_id.read();
+    let popup_proposals = popup_request_id
+        .and_then(|rid| proposal_items_by_request.read().get(&rid).cloned())
+        .unwrap_or_default();
+    let popup_selected_indexes = popup_request_id
+        .and_then(|rid| selected_proposal_indexes_by_request.read().get(&rid).cloned())
+        .unwrap_or_default();
+    let popup_apply_status = popup_request_id
+        .and_then(|rid| proposal_apply_status_by_request.read().get(&rid).cloned())
+        .unwrap_or_default();
+    let mut popup_request_ids: Vec<u64> = proposal_items_by_request
+        .read()
+        .iter()
+        .filter_map(|(rid, proposals)| if proposals.is_empty() { None } else { Some(*rid) })
+        .collect();
+    popup_request_ids.sort_unstable();
+    popup_request_ids.reverse();
 
     let file_link_map: std::collections::HashMap<String, Vec<u64>> = {
         let mut map: std::collections::HashMap<String, Vec<u64>> = std::collections::HashMap::new();
@@ -1405,6 +1435,311 @@ pub fn App() -> Element {
             }
             p { "{status}" }
             p { "{results_status}" }
+            if popup_open {
+                div { class: "proposal-popup-backdrop",
+                    div { class: "proposal-popup",
+                        div { class: "proposal-popup-head",
+                            h3 { "Sentence Actions" }
+                            button {
+                                class: "agent-btn ghost",
+                                onclick: move |_| sentence_popup_open.set(false),
+                                "Close"
+                            }
+                        }
+                        p { class: "proposal-meta",
+                            "Page {sentence_popup_page.read()}, lines {sentence_popup_line_start.read()}:{sentence_popup_col_start.read()}-{sentence_popup_line_end.read()}:{sentence_popup_col_end.read()}"
+                        }
+                        if !popup_request_ids.is_empty() {
+                            div { class: "proposal-actions",
+                                for req_id in popup_request_ids.iter() {
+                                    button {
+                                        class: if popup_request_id == Some(*req_id) { "agent-chip active" } else { "agent-chip" },
+                                        onclick: {
+                                            let req_id = *req_id;
+                                            move |_| active_proposal_request_id.set(Some(req_id))
+                                        },
+                                        "Request #{req_id}"
+                                    }
+                                }
+                            }
+                        }
+                        pre { class: "prompt-view", "{selected_sentence.read()}" }
+                        div { class: "proposal-actions",
+                            button {
+                                class: if *popup_action.read() == "discover" { "agent-chip active" } else { "agent-chip" },
+                                onclick: move |_| {
+                                    popup_action.set("discover".to_string());
+                                    custom_instruction.set("Find related implementation links for this sentence.".to_string());
+                                },
+                                "Discover"
+                            }
+                            button {
+                                class: if *popup_action.read() == "update" { "agent-chip active" } else { "agent-chip" },
+                                onclick: move |_| {
+                                    popup_action.set("update".to_string());
+                                    custom_instruction.set("Review existing links for this sentence and propose updates.".to_string());
+                                },
+                                "Update"
+                            }
+                            button {
+                                class: if *popup_action.read() == "delete" { "agent-chip active" } else { "agent-chip" },
+                                onclick: move |_| {
+                                    popup_action.set("delete".to_string());
+                                    custom_instruction.set("Identify incorrect links for this sentence and propose deletions.".to_string());
+                                },
+                                "Delete"
+                            }
+                        }
+                        textarea {
+                            class: "proposal-custom",
+                            rows: "4",
+                            value: "{custom_instruction}",
+                            placeholder: "Custom instruction for the agent...",
+                            oninput: move |evt| custom_instruction.set(evt.value().to_string()),
+                        }
+                        div { class: "proposal-buttons",
+                            button {
+                                class: "agent-btn",
+                                onclick: move |_| {
+                                    let sentence_text = selected_sentence.read().clone();
+                                    if sentence_text.trim().is_empty() {
+                                        status.set("No selected sentence.".to_string());
+                                        return;
+                                    }
+                                    let mut instruction = selection_instruction.read().clone();
+                                    let action_hint = match popup_action.read().as_str() {
+                                        "update" => "Focus on updating existing links when possible.",
+                                        "delete" => "Focus on finding incorrect links and proposing deletions.",
+                                        _ => "Focus on proposing useful new links.",
+                                    };
+                                    if !action_hint.is_empty() {
+                                        instruction.push_str("\n\nAction focus:\n");
+                                        instruction.push_str(action_hint);
+                                    }
+                                    let custom = custom_instruction.read().trim().to_string();
+                                    if !custom.is_empty() {
+                                        instruction.push_str("\n\nUser instruction:\n");
+                                        instruction.push_str(&custom);
+                                    }
+
+                                    let req_task = "link_discovery".to_string();
+                                    let line_start = *sentence_popup_line_start.read();
+                                    let col_start = *sentence_popup_col_start.read();
+                                    let line_end = *sentence_popup_line_end.read();
+                                    let col_end = *sentence_popup_col_end.read();
+
+                                    let req_id = *next_agent_request_id.read();
+                                    let created_ms = now_ms();
+                                    next_agent_request_id.set(req_id.saturating_add(1));
+                                    {
+                                        let mut reqs = agent_requests.write();
+                                        for req in reqs.iter_mut() {
+                                            req.expanded = false;
+                                        }
+                                        reqs.insert(
+                                            0,
+                                            AgentRequest {
+                                                id: req_id,
+                                                status: AgentRequestStatus::Pending,
+                                                task_type: req_task.clone(),
+                                                created_ms,
+                                                completed_ms: None,
+                                                selection_text: sentence_text.clone(),
+                                                line_start,
+                                                col_start,
+                                                line_end,
+                                                col_end,
+                                                instruction: instruction.clone(),
+                                                system_prompt: String::new(),
+                                                model: model_for_task(&req_task),
+                                                response: "Waiting for agent response...".to_string(),
+                                                context_snapshot: String::new(),
+                                                shell_outputs: Vec::new(),
+                                                error: None,
+                                                resolved_spans: Vec::new(),
+                                                links_count: 0,
+                                                expanded: true,
+                                            },
+                                        );
+                                    }
+
+                                    let task = QueuedAgentTask {
+                                        req_id,
+                                        req_task: req_task.clone(),
+                                        instruction: instruction.clone(),
+                                        sentence_text: sentence_text.clone(),
+                                        line_start,
+                                        col_start,
+                                        line_end,
+                                        col_end,
+                                    };
+
+                                    if active_request_id.read().is_some() && !*agent_done.read() {
+                                        let mut queue = pending_tasks.write();
+                                        queue.push(task.clone());
+                                        let queued_count = queue.len();
+                                        let log_id = *next_log_id.read();
+                                        next_log_id.set(log_id.saturating_add(1));
+                                        let body = format!(
+                                        "task_type={req_task}\nmodel={}\nselection=\"{}\"\nline_start={line_start} col_start={col_start}\nline_end={line_end} col_end={col_end}\n\nInstruction:\n{instruction}",
+                                        model_for_task(&req_task),
+                                        sentence_text
+                                    );
+                                        agent_log.write().push(crate::types::AgentLogEntry {
+                                            id: log_id,
+                                            created_ms: now_ms(),
+                                            title: format!("Request #{req_id} queued"),
+                                            body,
+                                        });
+                                        status.set(format!(
+                                            "Queued request #{req_id} ({} pending)",
+                                            queued_count
+                                        ));
+                                    } else {
+                                        start_task.borrow_mut()(task);
+                                    }
+                                },
+                                "Ask Agent"
+                            }
+                            button {
+                                class: "agent-btn",
+                                onclick: move |_| {
+                                    let Some(req_id) = *active_proposal_request_id.read() else {
+                                        status.set("No proposal request selected.".to_string());
+                                        return;
+                                    };
+                                    let proposals = proposal_items_by_request
+                                        .read()
+                                        .get(&req_id)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let selected = selected_proposal_indexes_by_request
+                                        .read()
+                                        .get(&req_id)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    let mut chosen: Vec<LinkProposal> = Vec::new();
+                                    let mut remaining: Vec<LinkProposal> = Vec::new();
+                                    for (idx, proposal) in proposals.iter().cloned().enumerate() {
+                                        if selected.contains(&idx) {
+                                            chosen.push(proposal);
+                                        } else {
+                                            remaining.push(proposal);
+                                        }
+                                    }
+                                    if chosen.is_empty() {
+                                        let mut status_map = proposal_apply_status_by_request.read().clone();
+                                        status_map.insert(req_id, "No proposals selected.".to_string());
+                                        proposal_apply_status_by_request.set(status_map);
+                                        return;
+                                    }
+                                    let mut proposal_apply_status_by_request = proposal_apply_status_by_request;
+                                    let mut proposal_items_by_request = proposal_items_by_request;
+                                    let mut selected_proposal_indexes_by_request = selected_proposal_indexes_by_request;
+                                    let mut active_proposal_request_id = active_proposal_request_id;
+                                    let mut links = links;
+                                    spawn_local(async move {
+                                        match apply_link_proposals(ApplyLinkProposalsRequest { proposals: chosen }).await {
+                                            Ok(resp) => {
+                                                let mut status_map = proposal_apply_status_by_request.read().clone();
+                                                if remaining.is_empty() {
+                                                    status_map.remove(&req_id);
+                                                } else {
+                                                    status_map.insert(req_id, format!(
+                                                        "Applied: +{} ~{} -{} (total links: {})",
+                                                        resp.added, resp.updated, resp.deleted, resp.total_links
+                                                    ));
+                                                }
+                                                proposal_apply_status_by_request.set(status_map);
+
+                                                let mut items_map = proposal_items_by_request.read().clone();
+                                                if remaining.is_empty() {
+                                                    items_map.remove(&req_id);
+                                                } else {
+                                                    items_map.insert(req_id, remaining.clone());
+                                                }
+                                                proposal_items_by_request.set(items_map.clone());
+
+                                                let mut selected_map =
+                                                    selected_proposal_indexes_by_request.read().clone();
+                                                if remaining.is_empty() {
+                                                    selected_map.remove(&req_id);
+                                                } else {
+                                                    let mut set = BTreeSet::new();
+                                                    for i in 0..remaining.len() {
+                                                        set.insert(i);
+                                                    }
+                                                    selected_map.insert(req_id, set);
+                                                }
+                                                selected_proposal_indexes_by_request.set(selected_map);
+
+                                                if remaining.is_empty() {
+                                                    let mut request_ids: Vec<u64> = items_map
+                                                        .iter()
+                                                        .filter_map(|(rid, ps)| if ps.is_empty() { None } else { Some(*rid) })
+                                                        .collect();
+                                                    request_ids.sort_unstable();
+                                                    request_ids.reverse();
+                                                    active_proposal_request_id.set(request_ids.first().copied());
+                                                }
+
+                                                let _ = save_proposal_set(SaveProposalSetRequest {
+                                                    request_id: req_id,
+                                                    proposals: remaining,
+                                                })
+                                                .await;
+
+                                                if let Ok(all) = load_links().await {
+                                                    links.set(all.links);
+                                                }
+                                            }
+                                            Err(err) => {
+                                                let mut status_map = proposal_apply_status_by_request.read().clone();
+                                                status_map.insert(req_id, format!("Apply failed: {err}"));
+                                                proposal_apply_status_by_request.set(status_map);
+                                            }
+                                        }
+                                    });
+                                },
+                                "Apply Selected"
+                            }
+                        }
+                        if !popup_apply_status.is_empty() {
+                            p { class: "proposal-apply-status", "{popup_apply_status}" }
+                        }
+                        div { class: "proposal-list",
+                            for (idx, proposal) in popup_proposals.iter().enumerate() {
+                                div { class: "proposal-row",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: popup_selected_indexes.contains(&idx),
+                                        onclick: {
+                                            let idx = idx;
+                                            move |_| {
+                                                if let Some(req_id) = *active_proposal_request_id.read() {
+                                                    let mut map = selected_proposal_indexes_by_request.read().clone();
+                                                    let mut set = map.get(&req_id).cloned().unwrap_or_default();
+                                                    if set.contains(&idx) {
+                                                        set.remove(&idx);
+                                                    } else {
+                                                        set.insert(idx);
+                                                    }
+                                                    map.insert(req_id, set);
+                                                    selected_proposal_indexes_by_request.set(map);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    div { class: "proposal-body",
+                                        p { class: "proposal-title", "{proposal_title(proposal)}" }
+                                        p { class: "proposal-summary", "{proposal.rationale}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             div { id: "workspace", class: "workspace",
                 div { class: "panel panel-pdf",
                     h3 { "Paper & Documentation" }
@@ -1839,4 +2174,11 @@ fn build_ws_url(session_id: &str) -> String {
     let host = location.host().unwrap_or_else(|_| "localhost".to_string());
     let ws_protocol = if protocol == "https:" { "wss" } else { "ws" };
     format!("{ws_protocol}://{host}/ws/agent/{session_id}")
+}
+
+fn proposal_title(proposal: &LinkProposal) -> String {
+    match proposal.link_id {
+        Some(id) => format!("{} #{}", proposal.action, id),
+        None => proposal.action.clone(),
+    }
 }

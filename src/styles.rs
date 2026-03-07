@@ -749,4 +749,101 @@ pub const APP_CSS: &str = r#"
   .tt-match { font-weight: 600; }
   .tt-yes { color: #4ade80; }
   .tt-no { color: #f87171; }
+  .proposal-popup-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.35);
+    z-index: 80;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1rem;
+  }
+  .proposal-popup {
+    width: min(920px, 96vw);
+    max-height: 90vh;
+    overflow: auto;
+    border: 1px solid #cbd5e1;
+    border-radius: 10px;
+    background: #ffffff;
+    padding: 0.8rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+  }
+  .proposal-popup-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .proposal-popup-head h3 {
+    margin: 0;
+    font-size: 15px;
+    color: #0f172a;
+  }
+  .proposal-meta {
+    margin: 0;
+    color: #64748b;
+    font-size: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .proposal-actions {
+    display: flex;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+  }
+  .proposal-custom {
+    width: 100%;
+    box-sizing: border-box;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+    padding: 0.5rem;
+    font-size: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .proposal-buttons {
+    display: flex;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+  }
+  .proposal-apply-status {
+    margin: 0;
+    font-size: 12px;
+    color: #1d4ed8;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .proposal-list {
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    background: #f8fafc;
+    max-height: 30vh;
+    overflow: auto;
+    padding: 0.4rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+  .proposal-row {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 0.5rem;
+    align-items: start;
+    border-bottom: 1px solid #e2e8f0;
+    padding: 0.28rem 0.2rem;
+  }
+  .proposal-row:last-child {
+    border-bottom: 0;
+  }
+  .proposal-title {
+    margin: 0;
+    color: #0f172a;
+    font-size: 12px;
+    font-weight: 600;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  .proposal-summary {
+    margin: 0.1rem 0 0;
+    color: #475569;
+    font-size: 12px;
+  }
 "#;

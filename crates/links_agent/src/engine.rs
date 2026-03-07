@@ -528,6 +528,8 @@ impl AgentEngine {
         let mut used_result_tool = false;
         let mut tool_rounds = 0u32;
         let max_tool_rounds = 100u32;
+        let mut missing_result_tool_retries = 0u32;
+        let max_missing_result_tool_retries = 3u32;
         let mut retryable_validation_failures: HashMap<String, u32> = HashMap::new();
 
         'tool_loop: while tool_rounds < max_tool_rounds {
@@ -610,6 +612,48 @@ impl AgentEngine {
                     });
                     final_text = Some(text);
                 }
+
+                if let Some(result_tool_name) = req.task.result_tool_name() {
+                    missing_result_tool_retries = missing_result_tool_retries.saturating_add(1);
+                    let message = format!(
+                        "model returned plain text but must call result tool `{result_tool_name}` (retry {missing_result_tool_retries}/{max_missing_result_tool_retries})"
+                    );
+                    on_event(AgentEvent::Error {
+                        message: message.clone(),
+                    });
+
+                    if let Some(output_items) = response.raw.get("output").and_then(|v| v.as_array()) {
+                        let mut seen_items: HashMap<String, ()> = HashMap::new();
+                        for item in input_items.iter() {
+                            if let Ok(key) = serde_json::to_string(item) {
+                                seen_items.insert(key, ());
+                            }
+                        }
+                        let mut new_items = Vec::new();
+                        for item in output_items {
+                            if let Ok(key) = serde_json::to_string(item) {
+                                if !seen_items.contains_key(&key) {
+                                    seen_items.insert(key, ());
+                                    new_items.push(item.clone());
+                                }
+                            }
+                        }
+                        input_items.extend(new_items);
+                    }
+
+                    if missing_result_tool_retries < max_missing_result_tool_retries {
+                        input_items.push(message_item(
+                            MessageRole::User,
+                            MessageContent::InputText {
+                                text: format!(
+                                    "Do not reply with plain text. Call `{result_tool_name}` now with the final JSON payload."
+                                ),
+                            },
+                        ));
+                        tool_rounds = tool_rounds.saturating_add(1);
+                        continue;
+                    }
+                }
                 break;
             }
 
@@ -651,24 +695,33 @@ impl AgentEngine {
                     }
                 }
 
-                if call.name != "shell" {
-                    self.handle_unknown_tool_call(&call, &mut on_event);
-                    continue;
-                }
-
                 on_event(AgentEvent::ToolCall {
                     name: call.name.clone(),
                     call_id: call.call_id.clone(),
                     arguments: call.arguments.clone(),
                 });
 
-                self.handle_shell_tool_call(
+                if call.name == "shell" {
+                    self.handle_shell_tool_call(
+                        &req,
+                        &call,
+                        &mut on_event,
+                        &mut new_items,
+                        &mut shell_outputs,
+                    )?;
+                    continue;
+                }
+
+                if self.handle_task_function_tool_call(
                     &req,
                     &call,
                     &mut on_event,
                     &mut new_items,
-                    &mut shell_outputs,
-                )?;
+                )? {
+                    continue;
+                }
+
+                self.handle_unknown_tool_call(&call, &mut on_event);
             }
 
             input_items.extend(new_items);
@@ -1000,6 +1053,115 @@ impl AgentEngine {
             new_items.push(to_json_value(tool_output_item));
         }
         Ok(())
+    }
+
+    fn handle_task_function_tool_call<T: TaskDefinition, F: FnMut(AgentEvent)>(
+        &self,
+        req: &AgentRequest<'_, T>,
+        call: &ToolCall,
+        on_event: &mut F,
+        new_items: &mut Vec<Value>,
+    ) -> Result<bool, AgentError> {
+        if call.tool_type != "function" {
+            return Ok(false);
+        }
+        let arguments: Value = match serde_json::from_str(&call.arguments) {
+            Ok(value) => value,
+            Err(err) => {
+                let message = format!("invalid {} arguments: {err}", call.name);
+                let payload = ToolErrorPayload {
+                    item_type: "function_call_output",
+                    call_id: call.call_id.clone(),
+                    error: message.clone(),
+                };
+                let payload_text = to_json_text(&payload);
+                on_event(AgentEvent::ToolResult {
+                    call_id: call.call_id.clone(),
+                    status: 1,
+                    stdout: String::new(),
+                    stderr: message,
+                    payload: payload_text.clone(),
+                });
+                let tool_output_item = FunctionCallOutputItem {
+                    item_type: "function_call_output",
+                    id: format!(
+                        "fco_{}",
+                        if call.id.is_empty() {
+                            &call.call_id
+                        } else {
+                            &call.id
+                        }
+                    ),
+                    call_id: call.call_id.clone(),
+                    output: payload_text,
+                };
+                new_items.push(to_json_value(tool_output_item));
+                return Ok(true);
+            }
+        };
+
+        match req
+            .task
+            .execute_function_tool(&call.name, &arguments, &req.input)
+        {
+            Ok(Some(output)) => {
+                let output_text =
+                    serde_json::to_string_pretty(&output).unwrap_or_else(|_| output.to_string());
+                on_event(AgentEvent::ToolResult {
+                    call_id: call.call_id.clone(),
+                    status: 0,
+                    stdout: output_text.clone(),
+                    stderr: String::new(),
+                    payload: output_text.clone(),
+                });
+                let tool_output_item = FunctionCallOutputItem {
+                    item_type: "function_call_output",
+                    id: format!(
+                        "fco_{}",
+                        if call.id.is_empty() {
+                            &call.call_id
+                        } else {
+                            &call.id
+                        }
+                    ),
+                    call_id: call.call_id.clone(),
+                    output: output.to_string(),
+                };
+                new_items.push(to_json_value(tool_output_item));
+                Ok(true)
+            }
+            Ok(None) => Ok(false),
+            Err(err) => {
+                let payload = ToolErrorPayload {
+                    item_type: "function_call_output",
+                    call_id: call.call_id.clone(),
+                    error: err.clone(),
+                };
+                let payload_text = to_json_text(&payload);
+                on_event(AgentEvent::ToolResult {
+                    call_id: call.call_id.clone(),
+                    status: 1,
+                    stdout: String::new(),
+                    stderr: err,
+                    payload: payload_text.clone(),
+                });
+                let tool_output_item = FunctionCallOutputItem {
+                    item_type: "function_call_output",
+                    id: format!(
+                        "fco_{}",
+                        if call.id.is_empty() {
+                            &call.call_id
+                        } else {
+                            &call.id
+                        }
+                    ),
+                    call_id: call.call_id.clone(),
+                    output: payload_text,
+                };
+                new_items.push(to_json_value(tool_output_item));
+                Ok(true)
+            }
+        }
     }
 }
 

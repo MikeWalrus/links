@@ -6,14 +6,18 @@ use crate::config::{
     build_sandbox_paths, collect_absolute_files_recursively, collect_files_recursively,
     load_agent_config, load_file_locations, load_result_paths, resolve_path_from_config_location,
 };
+#[cfg(feature = "server")]
+use crate::paper_code_links::apply_link_proposals_core;
+#[cfg(feature = "server")]
+use crate::paper_code_links::query_links_with_filters;
 use crate::paper_code_links::reload_links_cache;
 #[cfg(feature = "server")]
 use crate::task_specs::TaskSpec;
 use crate::text::render_result_filename;
 use crate::types::{
-    AgentEventsResponse, AgentServerRequest, AgentSessionStartResponse, CodeFileResponse,
-    LinkDiscoveryOutput, LinksWorkspaceResponse, PdfBytesResponse, ResultWriteRequest,
-    ResultWriteResponse,
+    AgentEventsResponse, AgentServerRequest, AgentSessionStartResponse, ApplyLinkProposalsRequest,
+    ApplyLinkProposalsResponse, CodeFileResponse, LinkProposalOutput, LinksWorkspaceResponse,
+    PdfBytesResponse, QueryLinksRequest, ResultWriteRequest, ResultWriteResponse,
 };
 use dioxus::prelude::*;
 
@@ -81,12 +85,32 @@ impl TaskDefinition for UiTaskDefinition {
     fn result_tool_name(&self) -> Option<&str> {
         self.task_spec.result_tool_name
     }
+
+    fn execute_function_tool(
+        &self,
+        name: &str,
+        arguments: &Value,
+        _input: &TaskInput,
+    ) -> Result<Option<Value>, String> {
+        if name != "query_links" {
+            return Ok(None);
+        }
+        let request: QueryLinksRequest = serde_json::from_value(arguments.clone())
+            .map_err(|e| format!("invalid query_links arguments: {e}"))?;
+        let response = query_links_with_filters(request.clone())
+            .map_err(|e| format!("query_links failed: {e}"))?;
+        Ok(Some(serde_json::json!({
+            "links": response.links,
+            "count": response.links.len(),
+            "filters": request
+        })))
+    }
 }
 
 #[cfg(feature = "server")]
 fn validate_link_discovery_output(output: &serde_json::Value) -> Result<(), String> {
-    let parsed: LinkDiscoveryOutput = serde_json::from_value(output.clone())
-        .map_err(|e| format!("invalid submit_links payload: {e}"))?;
+    let parsed: LinkProposalOutput = serde_json::from_value(output.clone())
+        .map_err(|e| format!("invalid submit_link_proposals payload: {e}"))?;
 
     let (cfg, cfg_path) = load_file_locations();
     let code_root = resolve_path_from_config_location(&cfg_path, &cfg.code.dir)
@@ -101,35 +125,163 @@ fn validate_link_discovery_output(output: &serde_json::Value) -> Result<(), Stri
     let mut file_text_cache: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
 
-    for (group_idx, group) in parsed.groups.iter().enumerate() {
-        validate_anchor_rel_path(
-            &group.origin,
-            &code_files,
-            &cfg,
-            &cfg_path,
-            &code_root,
-            &mut paper_text,
-            &mut file_text_cache,
-            group_idx,
-            true,
-        )?;
-        for (link_idx, link) in group.links.iter().enumerate() {
-            validate_anchor_rel_path(
-                link,
-                &code_files,
-                &cfg,
-                &cfg_path,
-                &code_root,
-                &mut paper_text,
-                &mut file_text_cache,
-                group_idx,
-                false,
-            )
-            .map_err(|e| format!("{e} (link index {link_idx})"))?;
+    for (proposal_idx, proposal) in parsed.proposals.iter().enumerate() {
+        if proposal.rationale.trim().is_empty() {
+            return Err(format!(
+                "proposal {proposal_idx} rationale must be non-empty"
+            ));
+        }
+        match proposal.action.as_str() {
+            "add" => {
+                let origin = proposal
+                    .origin
+                    .as_ref()
+                    .ok_or_else(|| format!("proposal {proposal_idx} action=add requires origin"))?;
+                let target = proposal
+                    .target
+                    .as_ref()
+                    .ok_or_else(|| format!("proposal {proposal_idx} action=add requires target"))?;
+                if proposal.matches.is_none() {
+                    return Err(format!(
+                        "proposal {proposal_idx} action=add requires matches"
+                    ));
+                }
+                if proposal
+                    .note
+                    .as_deref()
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+                {
+                    return Err(format!(
+                        "proposal {proposal_idx} action=add requires non-empty note"
+                    ));
+                }
+                validate_anchor_rel_path(
+                    origin,
+                    &code_files,
+                    &cfg,
+                    &cfg_path,
+                    &code_root,
+                    &mut paper_text,
+                    &mut file_text_cache,
+                    proposal_idx,
+                    true,
+                )?;
+                validate_anchor_rel_path(
+                    target,
+                    &code_files,
+                    &cfg,
+                    &cfg_path,
+                    &code_root,
+                    &mut paper_text,
+                    &mut file_text_cache,
+                    proposal_idx,
+                    false,
+                )?;
+            }
+            "update" => {
+                let link_id = proposal.link_id.ok_or_else(|| {
+                    format!("proposal {proposal_idx} action=update requires link_id")
+                })?;
+                if link_id == 0 {
+                    return Err(format!(
+                        "proposal {proposal_idx} action=update link_id must be > 0"
+                    ));
+                }
+                if proposal.origin.is_none()
+                    && proposal.target.is_none()
+                    && proposal.matches.is_none()
+                    && proposal.note.is_none()
+                {
+                    return Err(format!(
+                        "proposal {proposal_idx} action=update must include at least one changed field"
+                    ));
+                }
+                if let Some(origin) = proposal.origin.as_ref() {
+                    validate_anchor_rel_path(
+                        origin,
+                        &code_files,
+                        &cfg,
+                        &cfg_path,
+                        &code_root,
+                        &mut paper_text,
+                        &mut file_text_cache,
+                        proposal_idx,
+                        true,
+                    )?;
+                }
+                if let Some(target) = proposal.target.as_ref() {
+                    validate_anchor_rel_path(
+                        target,
+                        &code_files,
+                        &cfg,
+                        &cfg_path,
+                        &code_root,
+                        &mut paper_text,
+                        &mut file_text_cache,
+                        proposal_idx,
+                        false,
+                    )?;
+                }
+                if let Some(note) = proposal.note.as_ref() {
+                    if note.trim().is_empty() {
+                        return Err(format!(
+                            "proposal {proposal_idx} action=update note must be non-empty when provided"
+                        ));
+                    }
+                }
+            }
+            "delete" => {
+                let link_id = proposal.link_id.ok_or_else(|| {
+                    format!("proposal {proposal_idx} action=delete requires link_id")
+                })?;
+                if link_id == 0 {
+                    return Err(format!(
+                        "proposal {proposal_idx} action=delete link_id must be > 0"
+                    ));
+                }
+                if proposal.origin.is_some()
+                    || proposal.target.is_some()
+                    || proposal.matches.is_some()
+                    || proposal.note.is_some()
+                {
+                    return Err(format!(
+                        "proposal {proposal_idx} action=delete must not include origin/target/matches/note"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "proposal {proposal_idx} has invalid action '{other}' (expected add/update/delete)"
+                ));
+            }
         }
     }
 
     Ok(())
+}
+
+#[server]
+pub async fn apply_link_proposals(
+    req: ApplyLinkProposalsRequest,
+) -> Result<ApplyLinkProposalsResponse, ServerFnError> {
+    #[cfg(not(feature = "server"))]
+    {
+        let _ = req;
+        return Err(ServerFnError::new("server feature not enabled"));
+    }
+
+    #[cfg(feature = "server")]
+    {
+        let output = LinkProposalOutput {
+            proposals: req.proposals,
+        };
+        let value = serde_json::to_value(&output)
+            .map_err(|e| ServerFnError::new(format!("serialize proposals failed: {e}")))?;
+        validate_link_discovery_output(&value)
+            .map_err(|e| ServerFnError::new(format!("proposal validation failed: {e}")))?;
+        apply_link_proposals_core(output)
+    }
 }
 
 #[cfg(feature = "server")]

@@ -6,7 +6,7 @@ use crate::config::{
     collect_files_recursively, load_file_locations, resolve_path_from_config_location,
 };
 #[cfg(feature = "server")]
-use crate::types::{LinkDiscoveryOutput, SentenceExtractionOutput};
+use crate::types::{LinkProposalOutput, QueryLinksRequest, SentenceExtractionOutput};
 
 #[cfg(feature = "server")]
 #[derive(Clone, Debug)]
@@ -27,8 +27,11 @@ impl TaskSpec {
             },
             "link_discovery" => Self {
                 system_prompt: link_discovery_prompt(load_code_context()),
-                result_tool_name: Some("submit_links"),
-                tools: vec![link_discovery_tool_definition()],
+                result_tool_name: Some("submit_link_proposals"),
+                tools: vec![
+                    query_links_tool_definition(),
+                    link_discovery_tool_definition(),
+                ],
             },
             _ => Self {
                 system_prompt: default_prompt(),
@@ -54,47 +57,31 @@ Use the `extract_sentence_result` tool to submit the final result."
 #[cfg(feature = "server")]
 fn link_discovery_prompt(code_context: String) -> String {
     format!(
-        "You are given a selected passage. The instruction tells you the origin kind (Paper, Doc, or Code).\n\
+        "Task type: link_discovery\n\
+You are preparing user-reviewable link change proposals.\n\
 \n\
-Step 1 — Find the exact location in the origin:\n\
+Contract:\n\
+1. Determine exact origin anchor bounds.\n\
 {PAPER_ANCHOR_RULES}\n\
 {CODE_ANCHOR_RULES}\n\
 {DOC_ANCHOR_RULES}\n\
+2. Call `query_links` before proposing changes, then inspect code/docs with shell as needed.\n\
+3. Return exactly one `submit_link_proposals` call.\n\
 \n\
-Step 2 — Search for corresponding locations:\n\
-- For a Paper or Doc origin: search the codebase for code that implements or relates to the selected passage.\n\
-- For a Code origin: search results/paper.txt for sentences that describe or relate to the selected code.\n\
-- Use the shell to search source files.\n\
-- For each candidate, read enough of the file (including function bodies, not just signatures) to judge whether it actually matches and to find the specific lines.\n\
-{code_context}\n\
-\n\
-Step 3 — Submit with `submit_links`:\n\
-- groups: one or more (origin → links) pairs. Use multiple groups if the selection\n\
-  spans several distinct concepts that each link to different targets.\n\
-  Each group has:\n\
-  - origin: the exact passage in the source file that this group is about.\n\
-    - kind: \"Paper\", \"Doc\", or \"Code\" (matches the instruction).\n\
-    - display_text: the selected sentence (Paper/Doc) or first line of the selected code (Code).\n\
-    - line_start/col_start/line_end/col_end: exact bounds of that passage.\n\
-    - page: page number (0 if not Paper).\n\
-    - rel_path: relative path (empty string if Paper).\n\
-    - matches: set to false.\n\
-    - note: can be empty.\n\
-  - links: each discovered corresponding location with:\n\
-    - kind: \"Paper\", \"Doc\", or \"Code\".\n\
-    - display_text: first line or summary of the span.\n\
-    - line_start/col_start/line_end/col_end: exact bounds.\n\
-    - page: page number (0 if not Paper).\n\
-    - rel_path: path relative to the code root (empty string if Paper).\n\
-    - matches: true if it faithfully implements/describes the origin; false if it diverges.\n\
-    - note: reason or description; never leave this empty.\n\
+Proposal format:\n\
+- `action=\"add\"`: include `origin`, `target`, `matches`, `note`, `rationale`.\n\
+- `action=\"update\"`: include `link_id`, changed fields (`origin`/`target`/`matches`/`note`), and `rationale`.\n\
+- `action=\"delete\"`: include `link_id` and `rationale`.\n\
 \n\
 Rules:\n\
-- Do not include links you cannot find evidence for.\n\
-- An empty links list is a valid result.\n\
+- Propose only evidence-backed changes.\n\
+- `proposals` may be empty.\n\
 - All i64 fields must be non-negative integers.\n\
-- For Code link targets: point to the specific lines that implement the described behaviour, not just the function signature. Read the function body before deciding on bounds.\n\
-- If you submit multiple groups for the same selection, each group must link to the targets corresponding to its own origin."
+- For Code targets, use implementation lines (not just signatures).\n\
+- If the origin and target doesn't match, e.g., the code doesn't implement the idea mentioned, then set matches to false.\n\
+\n\
+Workspace:\n\
+{code_context}"
     )
 }
 
@@ -176,9 +163,21 @@ fn sentence_extraction_tool_definition() -> ToolDefinition {
 fn link_discovery_tool_definition() -> ToolDefinition {
     ToolDefinition {
         tool_type: "function",
-        name: "submit_links".to_string(),
-        description: "Submit the origin anchor and any discovered corresponding links.".to_string(),
-        strict: Some(true),
-        parameters: schemars_parameters::<LinkDiscoveryOutput>(),
+        name: "submit_link_proposals".to_string(),
+        description: "Submit proposed add/update/delete link operations for user review."
+            .to_string(),
+        strict: Some(false),
+        parameters: schemars_parameters::<LinkProposalOutput>(),
+    }
+}
+
+#[cfg(feature = "server")]
+fn query_links_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        tool_type: "function",
+        name: "query_links".to_string(),
+        description: "Read existing links with optional filters. Supports coarse filters (id/page/rel_path/matches/note_contains/limit) and anchor span filters (kind/page/rel_path/line_start/col_start/line_end/col_end) with overlap=true for span intersection across either anchor.".to_string(),
+        strict: Some(false),
+        parameters: schemars_parameters::<QueryLinksRequest>(),
     }
 }
