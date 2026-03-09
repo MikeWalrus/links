@@ -65,4 +65,7 @@ extern "C" {
 
     #[wasm_bindgen(js_name = setupSplineTooltip)]
     pub fn js_setup_spline_tooltip(overlay_id: String, tooltip_id: String);
+
+    #[wasm_bindgen(catch, js_name = setAgentTaskIndicators)]
+    pub fn js_set_agent_task_indicators(json: String) -> Result<(), JsValue>;
 }

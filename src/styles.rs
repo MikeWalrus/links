@@ -849,4 +849,37 @@ pub const APP_CSS: &str = r#"
     color: #475569;
     font-size: 12px;
   }
+  .agentTaskLayer {
+    position: absolute;
+    top: 0; left: 0;
+    width: 100%; height: 100%;
+    pointer-events: none;
+    z-index: 3;
+  }
+  .agent-task-pulse {
+    position: absolute;
+    background: rgba(251, 191, 36, 0.22);
+    animation: agent-task-pulse 1.4s ease-in-out infinite;
+    pointer-events: none;
+  }
+  @keyframes agent-task-pulse {
+    0%, 100% { opacity: 0.25; }
+    50% { opacity: 0.75; }
+  }
+  .agent-task-badge {
+    position: absolute;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    background: #6366f1;
+    color: white;
+    font-size: 9px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    z-index: 5;
+    transform: translate(-14px, 0);
+  }
 "#;

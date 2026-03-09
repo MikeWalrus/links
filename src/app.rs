@@ -17,8 +17,8 @@ use crate::js_bridge::{
     js_create_pdf_object_url, js_get_link_anchor_rects, js_get_results_payload,
     js_get_selection_line_columns, js_render_highlighted_code, js_render_pdf,
     js_resolve_agent_selection_to_highlights, js_set_agent_highlighted_token_indexes,
-    js_set_debug_mode, js_set_highlighted_token_indexes, js_set_link_pdf_char_highlights,
-    js_setup_spline_tooltip,
+    js_set_agent_task_indicators, js_set_debug_mode, js_set_highlighted_token_indexes,
+    js_set_link_pdf_char_highlights, js_setup_spline_tooltip,
 };
 use crate::paper_code_links::{load_links, load_proposal_sets, save_proposal_set};
 use crate::server::{
@@ -247,6 +247,7 @@ pub fn App() -> Element {
     let mut agent_events_index = use_signal(|| 0usize);
     let mut agent_done = use_signal(|| false);
     let mut active_request_id = use_signal(|| None::<u64>);
+    let mut active_queued_task = use_signal(|| None::<QueuedAgentTask>);
     let agent_status = use_signal(String::new);
     let agent_detail_title = use_signal(String::new);
     let agent_detail_content = use_signal(String::new);
@@ -432,6 +433,7 @@ pub fn App() -> Element {
         let mut next_log_id = next_log_id;
         let mut agent_requests = agent_requests;
         let mut active_proposal_request_id = active_proposal_request_id;
+        let mut active_queued_task = active_queued_task;
         let status = status;
 
         Rc::new(RefCell::new(move |task: QueuedAgentTask| {
@@ -474,8 +476,8 @@ pub fn App() -> Element {
             agent_done.set(false);
             agent_status.set("Starting agent...".to_string());
             active_request_id.set(Some(task.req_id));
+            active_queued_task.set(Some(task.clone()));
             agent_session_id.set(String::new());
-            active_proposal_request_id.set(None);
 
             let mut status_for_task = status;
             let mut agent_requests_for_task = agent_requests;
@@ -535,6 +537,35 @@ pub fn App() -> Element {
     let start_task_for_ws = start_task.clone();
 
     {
+        let active_queued_task = active_queued_task;
+        let pending_tasks = pending_tasks;
+        use_effect(move || {
+            let active = active_queued_task.read().clone();
+            let queue = pending_tasks.read().clone();
+            let mut indicators = Vec::<serde_json::Value>::new();
+            if let Some(t) = active {
+                indicators.push(serde_json::json!({
+                    "req_id": t.req_id,
+                    "line_start": t.line_start, "col_start": t.col_start,
+                    "line_end": t.line_end, "col_end": t.col_end,
+                    "status": "active", "queue_pos": 1
+                }));
+            }
+            for (i, t) in queue.iter().enumerate() {
+                indicators.push(serde_json::json!({
+                    "req_id": t.req_id,
+                    "line_start": t.line_start, "col_start": t.col_start,
+                    "line_end": t.line_end, "col_end": t.col_end,
+                    "status": "queued", "queue_pos": i + 2
+                }));
+            }
+            if let Ok(json) = serde_json::to_string(&indicators) {
+                let _ = js_set_agent_task_indicators(json);
+            }
+        });
+    }
+
+    {
         let agent_session_id = agent_session_id;
         let mut agent_events_index = agent_events_index;
         let mut agent_chat_items = agent_chat_items;
@@ -550,6 +581,7 @@ pub fn App() -> Element {
         let mut agent_status = agent_status;
         let mut websocket_handle = websocket_handle;
         let mut pending_tasks = pending_tasks;
+        let mut active_queued_task = active_queued_task;
         let start_task = start_task_for_ws.clone();
         use_effect(move || {
             let session_id = agent_session_id.read().clone();
@@ -713,8 +745,10 @@ pub fn App() -> Element {
                                             selected_proposal_indexes_by_request.read().clone();
                                         selected_map.insert(req_id_for_set, selected);
                                         selected_proposal_indexes_by_request.set(selected_map);
-                                        sentence_popup_open.set(true);
-                                        active_proposal_request_id.set(Some(req_id_for_set));
+                                        if !*sentence_popup_open.read() {
+                                            sentence_popup_open.set(true);
+                                            active_proposal_request_id.set(Some(req_id_for_set));
+                                        }
                                         let mut status_map =
                                             proposal_apply_status_by_request.read().clone();
                                         status_map.insert(req_id_for_set, format!(
@@ -830,6 +864,8 @@ pub fn App() -> Element {
                         }
                     } {
                         start_task.borrow_mut()(next_task);
+                    } else {
+                        active_queued_task.set(None);
                     }
                 }
             });
@@ -936,10 +972,6 @@ pub fn App() -> Element {
                     payload.clicked_token_index >= s.start && payload.clicked_token_index < s.end
                 }) {
                     active_sentence.write().insert(payload.page, idx);
-                    let token_indexes: Vec<usize> = (sentence.start..sentence.end).collect();
-                    let js_token_indexes = serde_wasm_bindgen::to_value(&token_indexes)
-                        .unwrap_or(wasm_bindgen::JsValue::NULL);
-                    js_set_highlighted_token_indexes(payload.page, js_token_indexes);
                     let sentence_text = sentence_text_from_range(&payload.tokens, sentence);
                     selected_sentence.set(sentence_text.clone());
                     let selection_coords = match js_get_selection_line_columns(
@@ -1207,7 +1239,8 @@ pub fn App() -> Element {
         .filter_map(|(rid, proposals)| if proposals.is_empty() { None } else { Some(*rid) })
         .collect();
     popup_request_ids.sort_unstable();
-    popup_request_ids.reverse();
+    let total_sets = popup_request_ids.len();
+    let current_pos = popup_request_ids.iter().position(|&r| Some(r) == popup_request_id).unwrap_or(0);
 
     let file_link_map: std::collections::HashMap<String, Vec<u64>> = {
         let mut map: std::collections::HashMap<String, Vec<u64>> = std::collections::HashMap::new();
@@ -1449,17 +1482,28 @@ pub fn App() -> Element {
                         p { class: "proposal-meta",
                             "Page {sentence_popup_page.read()}, lines {sentence_popup_line_start.read()}:{sentence_popup_col_start.read()}-{sentence_popup_line_end.read()}:{sentence_popup_col_end.read()}"
                         }
-                        if !popup_request_ids.is_empty() {
+                        if total_sets > 0 {
                             div { class: "proposal-actions",
-                                for req_id in popup_request_ids.iter() {
-                                    button {
-                                        class: if popup_request_id == Some(*req_id) { "agent-chip active" } else { "agent-chip" },
-                                        onclick: {
-                                            let req_id = *req_id;
-                                            move |_| active_proposal_request_id.set(Some(req_id))
-                                        },
-                                        "Request #{req_id}"
-                                    }
+                                button {
+                                    class: "agent-chip",
+                                    disabled: current_pos == 0,
+                                    onclick: {
+                                        let prev_id = if current_pos > 0 { popup_request_ids.get(current_pos - 1).copied() } else { None };
+                                        move |_| { if let Some(id) = prev_id { active_proposal_request_id.set(Some(id)); } }
+                                    },
+                                    "\u{2190}"
+                                }
+                                span { class: "agent-badge",
+                                    "Set {current_pos + 1} / {total_sets}"
+                                }
+                                button {
+                                    class: "agent-chip",
+                                    disabled: current_pos + 1 >= total_sets,
+                                    onclick: {
+                                        let next_id = popup_request_ids.get(current_pos + 1).copied();
+                                        move |_| { if let Some(id) = next_id { active_proposal_request_id.set(Some(id)); } }
+                                    },
+                                    "\u{2192}"
                                 }
                             }
                         }
@@ -1574,6 +1618,7 @@ pub fn App() -> Element {
                                         col_end,
                                     };
 
+                                    sentence_popup_open.set(false);
                                     if active_request_id.read().is_some() && !*agent_done.read() {
                                         let mut queue = pending_tasks.write();
                                         queue.push(task.clone());

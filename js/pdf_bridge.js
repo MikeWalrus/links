@@ -16,6 +16,7 @@ const agentCharHighlightState = new Map(); // page -> [{start,end}]
 const charBoxesByPage = new Map(); // page -> [{start,end,x,y,width,height}]
 const linkHighlightStateByPage = new Map(); // page -> [{token_indexes, color, link_id}] (legacy)
 const linkPdfCharState = []; // [{line_start, col_start, line_end, col_end, display_text, color, link_id}]
+const agentTaskIndicatorState = []; // [{req_id, charRanges, status, queue_pos}]
 let activeRenderToken = 0;
 const artifactState = {
   docId: "doc",
@@ -719,6 +720,72 @@ export function setLinkPdfCharHighlights(highlightsJson) {
   applyLinkPdfCharHighlightsAllPages();
 }
 
+function ensureAgentTaskLayer(page) {
+  const root = document.querySelector(`#pdf-root .pdf-page:nth-child(${page})`);
+  if (!root) return null;
+  let layer = root.querySelector(".agentTaskLayer");
+  if (!layer) {
+    layer = document.createElement("div");
+    layer.className = "agentTaskLayer";
+    root.appendChild(layer);
+  }
+  return layer;
+}
+
+function applyAgentTaskIndicatorsToPage(page, precomputed) {
+  const layer = ensureAgentTaskLayer(page);
+  if (!layer) return;
+  layer.innerHTML = "";
+  const boxes = charBoxesByPage.get(page) || [];
+
+  for (const { status, queue_pos, range } of precomputed) {
+    if (!range) continue;
+    if (status === "active") {
+      for (const box of boxes) {
+        if (box.end <= range.start || box.start >= range.end) continue;
+        const el = document.createElement("div");
+        el.className = "agent-task-pulse";
+        el.style.left = `${box.x}px`;
+        el.style.top = `${box.y}px`;
+        el.style.width = `${Math.max(1, box.width)}px`;
+        el.style.height = `${Math.max(1, box.height)}px`;
+        layer.appendChild(el);
+      }
+    }
+    // badge for both active and queued
+    const first = boxes.find(b => b.start >= range.start && b.start < range.end);
+    if (first) {
+      const badge = document.createElement("div");
+      badge.className = "agent-task-badge";
+      badge.textContent = String(queue_pos);
+      badge.style.left = `${first.x}px`;
+      badge.style.top = `${first.y}px`;
+      layer.appendChild(badge);
+    }
+  }
+}
+
+function applyAgentTaskIndicatorsAllPages() {
+  const precomputed = agentTaskIndicatorState.map(t => {
+    const offsets = resolveSelectionToCharRange(t.line_start, t.col_start, t.line_end, t.col_end, "");
+    const charRanges = resolveCharRangesByOffsets(offsets.start, offsets.end);
+    return { ...t, charRanges };
+  });
+  for (const page of charBoxesByPage.keys()) {
+    applyAgentTaskIndicatorsToPage(page, precomputed.map(p => ({
+      ...p,
+      range: p.charRanges.find(r => r.page === page),
+    })));
+  }
+}
+
+export function setAgentTaskIndicators(json) {
+  const tasks = JSON.parse(json);
+  agentTaskIndicatorState.length = 0;
+  for (const t of tasks) agentTaskIndicatorState.push(t);
+  applyAgentTaskIndicatorsAllPages();
+}
+
 export function createPdfObjectUrl(bytes) {
   const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   const blob = new Blob([arr], { type: "application/pdf" });
@@ -766,6 +833,7 @@ function reapplyHighlights() {
     setAgentHighlightedTokenIndexes(page, tokenIndexes);
   }
   applyLinkPdfCharHighlightsAllPages();
+  applyAgentTaskIndicatorsAllPages();
   for (const [page] of linkHighlightStateByPage.entries()) {
     applyLinkHighlightsToPage(page);
   }
@@ -1131,12 +1199,6 @@ export function setupSplineTooltip(overlayId, tooltipId) {
       pdfRoot?.querySelectorAll(`.link-char-highlight[data-link-id="${id}"]`).forEach(el => {
         el.classList.toggle('spline-hover', on);
       });
-    }
-    if (on && pdfRoot) {
-      const first = pdfRoot.querySelector(`.link-char-highlight[data-link-id="${linkIds[0]}"]`);
-      if (first && !isElementVisibleInContainer(pdfRoot, first)) {
-        scrollIntoContainer(pdfRoot, first, alignFromTargetPosition(pdfRoot, first));
-      }
     }
   }
 

@@ -203,10 +203,14 @@ pub struct AnchorResult {
     pub line_end: i64,
     pub col_end: i64,
     /// PDF page number; 0 for non-paper anchors.
+    #[serde(default)]
     pub page: i64,
-    /// Path relative to the project root; empty string for paper anchors.
-    pub rel_path: String,
+    /// Path relative to the project root. Omit or set null for Paper anchors.
+    #[serde(default)]
+    pub rel_path: Option<String>,
+    #[serde(default)]
     pub matches: bool,
+    #[serde(default)]
     pub note: String,
 }
 

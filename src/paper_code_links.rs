@@ -289,7 +289,7 @@ fn anchor_from_result(r: &crate::types::AnchorResult) -> Option<Anchor> {
             plaintext_col_end: r.col_end.max(0) as usize,
         })),
         "Doc" => Some(Anchor::Doc(DocAnchor {
-            rel_path: r.rel_path.clone(),
+            rel_path: r.rel_path.clone().unwrap_or_default(),
             line_start: r.line_start.max(0) as usize,
             col_start: r.col_start.max(0) as usize,
             line_end: r.line_end.max(0) as usize,
@@ -297,7 +297,7 @@ fn anchor_from_result(r: &crate::types::AnchorResult) -> Option<Anchor> {
             display_text: r.display_text.clone(),
         })),
         "Code" => Some(Anchor::Code(CodeAnchor {
-            rel_path: r.rel_path.clone(),
+            rel_path: r.rel_path.clone().unwrap_or_default(),
             line_start: r.line_start.max(0) as usize,
             col_start: r.col_start.max(0) as usize,
             line_end: r.line_end.max(0) as usize,

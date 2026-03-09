@@ -297,16 +297,9 @@ fn validate_anchor_rel_path(
     is_origin: bool,
 ) -> Result<(), String> {
     let role = if is_origin { "origin" } else { "link" };
-    if !is_origin && anchor.note.trim().is_empty() {
-        return Err(format!("group {group_idx} {role} note must be non-empty"));
-    }
+    let rel_path = anchor.rel_path.as_deref().unwrap_or("").trim().to_string();
     match anchor.kind.as_str() {
         "Paper" => {
-            if !anchor.rel_path.is_empty() {
-                return Err(format!(
-                    "group {group_idx} {role} rel_path must be empty for Paper anchors"
-                ));
-            }
             if paper_text.is_none() {
                 let result_cfg = load_result_paths();
                 let base_dir = std::path::PathBuf::from(&result_cfg.base_dir);
@@ -326,26 +319,24 @@ fn validate_anchor_rel_path(
             validate_sentence_quality(anchor, group_idx, role)?;
         }
         "Code" => {
-            if anchor.rel_path.is_empty() {
+            if rel_path.is_empty() {
                 return Err(format!(
                     "group {group_idx} {role} rel_path must be non-empty for Code anchors"
                 ));
             }
-            if std::path::Path::new(&anchor.rel_path).is_absolute() {
+            if std::path::Path::new(&rel_path).is_absolute() {
                 return Err(format!(
-                    "group {group_idx} {role} rel_path must be relative for Code anchors: '{}'",
-                    anchor.rel_path
+                    "group {group_idx} {role} rel_path must be relative for Code anchors: '{rel_path}'"
                 ));
             }
-            if !code_files.contains(&anchor.rel_path) {
+            if !code_files.contains(&rel_path) {
                 return Err(format!(
-                    "group {group_idx} {role} rel_path '{}' is not a file under configured code.dir",
-                    anchor.rel_path
+                    "group {group_idx} {role} rel_path '{rel_path}' is not a file under configured code.dir"
                 ));
             }
-            let key = format!("code:{}", anchor.rel_path);
+            let key = format!("code:{rel_path}");
             if !file_text_cache.contains_key(&key) {
-                let path = code_root.join(&anchor.rel_path);
+                let path = code_root.join(&rel_path);
                 let raw = std::fs::read_to_string(&path).map_err(|e| {
                     format!(
                         "failed to read code file '{}' for span validation: {e}",
@@ -359,17 +350,16 @@ fn validate_anchor_rel_path(
             }
         }
         "Doc" => {
-            if anchor.rel_path.is_empty() {
+            if rel_path.is_empty() {
                 return Err(format!(
                     "group {group_idx} {role} rel_path must be non-empty for Doc anchors"
                 ));
             }
-            let requested = std::path::PathBuf::from(&anchor.rel_path);
+            let requested = std::path::PathBuf::from(&rel_path);
             let requested = if requested.is_absolute() {
                 requested.canonicalize().map_err(|e| {
                     format!(
-                        "group {group_idx} {role} doc rel_path '{}' could not be resolved: {e}",
-                        anchor.rel_path
+                        "group {group_idx} {role} doc rel_path '{rel_path}' could not be resolved: {e}"
                     )
                 })?
             } else {
@@ -380,8 +370,7 @@ fn validate_anchor_rel_path(
                     .canonicalize()
                     .map_err(|e| {
                         format!(
-                            "group {group_idx} {role} doc rel_path '{}' could not be resolved: {e}",
-                            anchor.rel_path
+                            "group {group_idx} {role} doc rel_path '{rel_path}' could not be resolved: {e}"
                         )
                     })?
             };
@@ -403,8 +392,7 @@ fn validate_anchor_rel_path(
             }
             if !doc_allowed {
                 return Err(format!(
-                    "group {group_idx} {role} doc rel_path '{}' is outside configured documentation paths",
-                    anchor.rel_path
+                    "group {group_idx} {role} doc rel_path '{rel_path}' is outside configured documentation paths"
                 ));
             }
 
@@ -523,18 +511,6 @@ fn validate_sentence_quality(
     if !ends_like_sentence {
         return Err(format!(
             "{RETRYABLE_VALIDATION_PREFIX}group {group_idx} {role} display_text does not end like a complete sentence: '{}'",
-            anchor.display_text
-        ));
-    }
-
-    // Heuristic: if there are multiple sentence terminators, it's likely more than one sentence.
-    let terminators = text
-        .chars()
-        .filter(|c| matches!(c, '.' | '?' | '!'))
-        .count();
-    if terminators > 1 {
-        return Err(format!(
-            "{RETRYABLE_VALIDATION_PREFIX}group {group_idx} {role} display_text appears to contain multiple sentences: '{}'",
             anchor.display_text
         ));
     }
