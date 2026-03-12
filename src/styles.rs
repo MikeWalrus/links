@@ -126,6 +126,44 @@ pub const APP_CSS: &str = r#"
     font-size: 12px;
     line-height: 1.45;
     white-space: pre-wrap;
+    cursor: pointer;
+  }
+  .doc-link-highlight {
+    position: absolute;
+    left: 0; right: 0;
+    pointer-events: none;
+    transition: filter 0.12s;
+  }
+  .doc-link-highlight.spline-hover {
+    filter: brightness(1.5) saturate(1.3);
+  }
+  .doc-task-pulse {
+    position: absolute;
+    left: 0; right: 0;
+    background: rgba(251, 191, 36, 0.18);
+    animation: agent-task-pulse 1.4s ease-in-out infinite;
+    pointer-events: none;
+    z-index: 2;
+  }
+  .doc-task-badge {
+    position: absolute;
+    width: 15px; height: 15px;
+    border-radius: 50%;
+    background: #6366f1;
+    color: white;
+    font-size: 9px; font-weight: 700;
+    display: flex; align-items: center; justify-content: center;
+    pointer-events: none;
+    z-index: 3;
+    transform: translate(-100%, 0);
+  }
+  .doc-agent-highlight {
+    position: absolute;
+    left: 0; right: 0;
+    background: rgba(251, 191, 36, 0.25);
+    border-left: 3px solid #f59e0b;
+    pointer-events: none;
+    z-index: 2;
   }
   .hidden-pane { display: none; }
   .code-layout {

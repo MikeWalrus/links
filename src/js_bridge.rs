@@ -68,4 +68,19 @@ extern "C" {
 
     #[wasm_bindgen(catch, js_name = setAgentTaskIndicators)]
     pub fn js_set_agent_task_indicators(json: String) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(catch, js_name = getDocClickContext)]
+    pub fn js_get_doc_click_context(pre_id: String) -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(catch, js_name = applyDocLinkHighlights)]
+    pub fn js_apply_doc_link_highlights(json: String) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(js_name = clearDocLinkHighlights)]
+    pub fn js_clear_doc_link_highlights();
+
+    #[wasm_bindgen(catch, js_name = setDocTaskIndicators)]
+    pub fn js_set_doc_task_indicators(json: String) -> Result<(), JsValue>;
+
+    #[wasm_bindgen(catch, js_name = setDocAgentHighlight)]
+    pub fn js_set_doc_agent_highlight(line_start: usize, line_end: usize) -> Result<(), JsValue>;
 }

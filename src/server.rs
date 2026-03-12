@@ -316,7 +316,6 @@ fn validate_anchor_rel_path(
             if let Some(text) = paper_text.as_ref() {
                 validate_text_span(text, anchor, group_idx, role, "paper text")?;
             }
-            validate_sentence_quality(anchor, group_idx, role)?;
         }
         "Code" => {
             if rel_path.is_empty() {
@@ -468,55 +467,6 @@ fn validate_text_span(
     Ok(())
 }
 
-#[cfg(feature = "server")]
-fn validate_sentence_quality(
-    anchor: &crate::types::AnchorResult,
-    group_idx: usize,
-    role: &str,
-) -> Result<(), String> {
-    let text = anchor.display_text.trim();
-    if text.is_empty() {
-        return Err(format!(
-            "{RETRYABLE_VALIDATION_PREFIX}group {group_idx} {role} display_text is empty; expected one complete sentence"
-        ));
-    }
-
-    let words = text
-        .split_whitespace()
-        .filter(|w| w.chars().any(|c| c.is_alphanumeric()))
-        .count();
-    if words < 3 {
-        return Err(format!(
-            "{RETRYABLE_VALIDATION_PREFIX}group {group_idx} {role} display_text is too short to be a complete sentence: '{}'",
-            anchor.display_text
-        ));
-    }
-
-    let starts_like_sentence = text
-        .chars()
-        .find(|c| !c.is_whitespace())
-        .map(|c| c.is_uppercase() || c.is_ascii_digit() || matches!(c, '"' | '\'' | '(' | '['))
-        .unwrap_or(false);
-    if !starts_like_sentence {
-        return Err(format!(
-            "{RETRYABLE_VALIDATION_PREFIX}group {group_idx} {role} display_text does not look like a sentence start: '{}'",
-            anchor.display_text
-        ));
-    }
-
-    let ends_like_sentence = {
-        let trimmed = text.trim_end_matches(|c: char| matches!(c, '"' | '\'' | ')' | ']'));
-        trimmed.ends_with('.') || trimmed.ends_with('?') || trimmed.ends_with('!')
-    };
-    if !ends_like_sentence {
-        return Err(format!(
-            "{RETRYABLE_VALIDATION_PREFIX}group {group_idx} {role} display_text does not end like a complete sentence: '{}'",
-            anchor.display_text
-        ));
-    }
-
-    Ok(())
-}
 
 #[cfg(feature = "server")]
 fn load_agent_context_from_disk() -> AgentContext {

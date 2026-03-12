@@ -779,6 +779,316 @@ function applyAgentTaskIndicatorsAllPages() {
   }
 }
 
+// ---- Doc overlay helpers ----
+
+function getDocPreElement() {
+  return document.getElementById('doc-view-pre');
+}
+
+function ensureDocPreRelative() {
+  const pre = getDocPreElement();
+  if (pre && getComputedStyle(pre).position === 'static') {
+    pre.style.position = 'relative';
+  }
+  return pre;
+}
+
+// Return { top, height } in pixels relative to `pre` for the given 1-based line range.
+// Uses the Range API so wrapping lines (white-space: pre-wrap) are handled correctly.
+function getDocLinePixelBounds(pre, lineStart, lineEnd) {
+  // Find the largest text node — the document content. Overlay divs may also be children,
+  // so we pick the text node with the most characters.
+  const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+  let textNode = null, bestLen = 0, node;
+  while ((node = walker.nextNode())) {
+    if (node.textContent.length > bestLen) { bestLen = node.textContent.length; textNode = node; }
+  }
+  if (!textNode) return null;
+
+  const text = textNode.textContent;
+
+  // Returns char offset of the start of the given 1-based line number.
+  function lineOffset(n) {
+    if (n <= 1) return 0;
+    let line = 1;
+    for (let i = 0; i < text.length; i++) {
+      if (text[i] === '\n' && ++line === n) return i + 1;
+    }
+    return text.length;
+  }
+
+  const startOff = lineOffset(lineStart);
+  const endLineOff = lineOffset(lineEnd);
+  let endOff = endLineOff;
+  while (endOff < text.length && text[endOff] !== '\n') endOff++;
+  if (endOff <= startOff) endOff = Math.min(startOff + 1, text.length);
+
+  try {
+    const range = document.createRange();
+    range.setStart(textNode, Math.min(startOff, text.length));
+    range.setEnd(textNode, Math.min(endOff, text.length));
+    const rects = Array.from(range.getClientRects());
+    if (!rects.length) return null;
+    const preRect = pre.getBoundingClientRect();
+    const topAbs = Math.min(...rects.map(r => r.top));
+    const botAbs = Math.max(...rects.map(r => r.bottom));
+    return { top: topAbs - preRect.top + pre.scrollTop, height: botAbs - topAbs };
+  } catch (_) { return null; }
+}
+
+export function applyDocLinkHighlights(json) {
+  clearDocLinkHighlightsInternal();
+  const highlights = JSON.parse(json);
+  const pre = ensureDocPreRelative();
+  if (!pre) return;
+  for (const h of highlights) {
+    const bounds = getDocLinePixelBounds(pre, h.line_start, h.line_end);
+    if (!bounds) continue;
+    const el = document.createElement('div');
+    el.className = 'doc-link-highlight';
+    el.dataset.linkId = String(h.link_id);
+    el.style.backgroundColor = colorWithAlpha(h.color, 0.15);
+    el.style.borderLeft = `3px solid ${h.color}`;
+    el.style.top = `${bounds.top}px`;
+    el.style.height = `${bounds.height}px`;
+    pre.appendChild(el);
+  }
+}
+
+function clearDocLinkHighlightsInternal() {
+  const pre = getDocPreElement();
+  if (pre) pre.querySelectorAll('.doc-link-highlight').forEach(el => el.remove());
+}
+
+export function clearDocLinkHighlights() {
+  clearDocLinkHighlightsInternal();
+}
+
+// ---- Doc task indicators ----
+
+const docTaskIndicatorState = [];
+
+export function setDocTaskIndicators(json) {
+  docTaskIndicatorState.length = 0;
+  const tasks = JSON.parse(json);
+  for (const t of tasks) docTaskIndicatorState.push(t);
+  applyDocTaskIndicators();
+}
+
+function applyDocTaskIndicators() {
+  const pre = ensureDocPreRelative();
+  if (!pre) return;
+  pre.querySelectorAll('.doc-task-pulse, .doc-task-badge').forEach(el => el.remove());
+  const paddingLeft = parseFloat(getComputedStyle(pre).paddingLeft) || 12;
+  for (const t of docTaskIndicatorState) {
+    const bounds = getDocLinePixelBounds(pre, t.line_start, t.line_end);
+    if (!bounds) continue;
+    if (t.status === 'active') {
+      const pulse = document.createElement('div');
+      pulse.className = 'doc-task-pulse';
+      pulse.style.top = `${bounds.top}px`;
+      pulse.style.height = `${bounds.height}px`;
+      pre.appendChild(pulse);
+    }
+    const badge = document.createElement('div');
+    badge.className = 'doc-task-badge';
+    badge.textContent = String(t.queue_pos);
+    badge.style.top = `${bounds.top}px`;
+    badge.style.left = `${paddingLeft}px`;
+    pre.appendChild(badge);
+  }
+}
+
+// ---- Doc agent highlight ----
+
+export function setDocAgentHighlight(lineStart, lineEnd) {
+  const pre = ensureDocPreRelative();
+  if (!pre) return;
+  pre.querySelectorAll('.doc-agent-highlight').forEach(el => el.remove());
+  if (!lineStart || lineStart <= 0) return;
+  const bounds = getDocLinePixelBounds(pre, lineStart, lineEnd);
+  if (!bounds) return;
+  const el = document.createElement('div');
+  el.className = 'doc-agent-highlight';
+  el.style.top = `${bounds.top}px`;
+  el.style.height = `${bounds.height}px`;
+  pre.appendChild(el);
+}
+
+// Split a paragraph of plain text into sentence spans.
+// Each span: { start: charOffset, end: charOffset, text: string }
+// Mirrors the heuristics in src/text.rs: ends_sentence + has_mid_sentence_boundary.
+function splitParaIntoSentences(text) {
+  const ABBREV = /\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|etc|Fig|Eq|Sec|al|e\.g|i\.e|cf|approx|est|dept|govt|univ|assoc|mfg|corp|inc|vol|no)\s*\.$/i;
+  const out = [];
+  let start = 0;
+
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c !== "." && c !== "!" && c !== "?") continue;
+
+    // Scan past closing quotes/parens on the same line
+    let j = i + 1;
+    while (j < text.length && /['")\]}\s]/.test(text[j]) && text[j] !== "\n") j++;
+
+    const atEnd = j >= text.length;
+    const atNewline = !atEnd && text[j] === "\n";
+    const atUpper = !atEnd && !atNewline && /[A-Z"']/.test(text[j]);
+
+    if (!atEnd && !atNewline && !atUpper) continue;
+
+    // Skip known abbreviations (only relevant for trailing period)
+    if (c === ".") {
+      const before = text.slice(Math.max(0, i - 15), i + 1);
+      if (ABBREV.test(before)) continue;
+    }
+
+    const seg = text.slice(start, j).trim();
+    if (seg) out.push({ start, end: j, text: seg });
+
+    // Advance past leading whitespace for the next sentence (not newlines)
+    while (j < text.length && text[j] === " ") j++;
+    start = j;
+    i = j - 1;
+  }
+
+  const trailing = text.slice(start).trim();
+  if (trailing) out.push({ start, end: text.length, text: trailing });
+  return out.length > 0 ? out : [{ start: 0, end: text.length, text: text.trim() }];
+}
+
+export function getDocClickContext(preId) {
+  const pre = document.getElementById(preId);
+  if (!pre) return null;
+
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) return null;
+
+  const range = selection.getRangeAt(0);
+  if (!pre.contains(range.startContainer)) return null;
+
+  // Walk text nodes to find absolute character offset of the caret.
+  let caretOffset = 0;
+  const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
+  let node;
+  while ((node = walker.nextNode())) {
+    if (node === range.startContainer) {
+      caretOffset += range.startOffset;
+      break;
+    }
+    caretOffset += node.textContent.length;
+  }
+
+  const text = pre.textContent || "";
+  const lines = text.split("\n");
+
+  // Convert a char offset in `text` to 1-based { line, col }.
+  function offsetToLineCol(off) {
+    const before = text.slice(0, Math.min(off, text.length));
+    const parts = before.split("\n");
+    return { line: parts.length, col: parts[parts.length - 1].length + 1 };
+  }
+
+  // Find clicked line index (0-based).
+  let charPos = 0;
+  let clickedLineIdx = lines.length - 1;
+  for (let i = 0; i < lines.length; i++) {
+    if (caretOffset <= charPos + lines[i].length) {
+      clickedLineIdx = i;
+      break;
+    }
+    charPos += lines[i].length + 1;
+  }
+
+  const clickedLine = lines[clickedLineIdx] || "";
+
+  // Markdown headings → return the heading line.
+  if (/^#{1,6}\s/.test(clickedLine)) {
+    return {
+      line_start: clickedLineIdx + 1, col_start: 1,
+      line_end: clickedLineIdx + 1, col_end: clickedLine.length + 1,
+      display_text: clickedLine.trim(),
+    };
+  }
+
+  // List items → return the item line (+ any indented continuation lines).
+  if (/^[-*+]\s/.test(clickedLine) || /^\d+\.\s/.test(clickedLine)) {
+    let itemEnd = clickedLineIdx;
+    while (
+      itemEnd + 1 < lines.length &&
+      lines[itemEnd + 1].trim() !== "" &&
+      !/^[-*+]\s/.test(lines[itemEnd + 1]) &&
+      !/^\d+\.\s/.test(lines[itemEnd + 1]) &&
+      !/^#{1,6}\s/.test(lines[itemEnd + 1])
+    ) itemEnd++;
+    const display = lines.slice(clickedLineIdx, itemEnd + 1).join("\n").trim();
+    return {
+      line_start: clickedLineIdx + 1, col_start: 1,
+      line_end: itemEnd + 1, col_end: lines[itemEnd].length + 1,
+      display_text: display,
+    };
+  }
+
+  // Code fence → return the entire fence block.
+  {
+    let inFence = false;
+    let fenceStart = -1;
+    for (let i = 0; i < lines.length; i++) {
+      if (/^```/.test(lines[i].trim())) {
+        if (!inFence) {
+          inFence = true;
+          fenceStart = i;
+        } else {
+          if (clickedLineIdx >= fenceStart && clickedLineIdx <= i) {
+            const display = lines.slice(fenceStart, i + 1).join("\n");
+            return {
+              line_start: fenceStart + 1, col_start: 1,
+              line_end: i + 1, col_end: lines[i].length + 1,
+              display_text: display,
+            };
+          }
+          inFence = false;
+          fenceStart = -1;
+        }
+      }
+    }
+  }
+
+  // Find paragraph boundaries (blank-line delimited).
+  let paraStart = clickedLineIdx;
+  while (paraStart > 0 && lines[paraStart - 1].trim() !== "") paraStart--;
+  let paraEnd = clickedLineIdx;
+  while (paraEnd < lines.length - 1 && lines[paraEnd + 1].trim() !== "") paraEnd++;
+
+  // Char offset of paragraph start in the full text.
+  let paraCharOffset = 0;
+  for (let i = 0; i < paraStart; i++) paraCharOffset += lines[i].length + 1;
+  const paraText = lines.slice(paraStart, paraEnd + 1).join("\n");
+  const caretInPara = caretOffset - paraCharOffset;
+
+  // Split paragraph into sentences, find the one containing the caret.
+  const sentences = splitParaIntoSentences(paraText);
+  const found =
+    sentences.find(s => caretInPara >= s.start && caretInPara < s.end) ??
+    sentences[sentences.length - 1];
+
+  if (!found || !found.text.trim()) {
+    return {
+      line_start: paraStart + 1, col_start: 1,
+      line_end: paraEnd + 1, col_end: lines[paraEnd].length + 1,
+      display_text: paraText.trim(),
+    };
+  }
+
+  const startLC = offsetToLineCol(paraCharOffset + found.start);
+  const endLC   = offsetToLineCol(paraCharOffset + found.end);
+  return {
+    line_start: startLC.line, col_start: startLC.col,
+    line_end:   endLC.line,   col_end:   endLC.col,
+    display_text: found.text.trim(),
+  };
+}
+
 export function setAgentTaskIndicators(json) {
   const tasks = JSON.parse(json);
   agentTaskIndicatorState.length = 0;
@@ -1115,14 +1425,29 @@ export function getLinkAnchorRects() {
   const workspace = document.getElementById('workspace');
   if (!workspace) return '[]';
   const workRect = workspace.getBoundingClientRect();
+
+  // byLink: link_id → { pdf: [], doc: [], code: null, isTree: bool, filename: str }
   const byLink = new Map();
+  function getOrCreate(linkId) {
+    if (!byLink.has(linkId)) byLink.set(linkId, { pdf: [], doc: [], code: null, isTree: false, filename: '' });
+    return byLink.get(linkId);
+  }
 
   document.querySelectorAll('#pdf-root .link-char-anchor').forEach(el => {
     const linkId = Number(el.dataset.linkId);
     if (!linkId) return;
     const r = el.getBoundingClientRect();
-    if (!byLink.has(linkId)) byLink.set(linkId, { pdf: [], code: null });
-    byLink.get(linkId).pdf.push({
+    getOrCreate(linkId).pdf.push({
+      x: r.left - workRect.left, y: r.top - workRect.top,
+      right: r.right - workRect.left, bottom: r.bottom - workRect.top,
+    });
+  });
+
+  document.querySelectorAll('.doc-link-highlight').forEach(el => {
+    const linkId = Number(el.dataset.linkId);
+    if (!linkId) return;
+    const r = el.getBoundingClientRect();
+    getOrCreate(linkId).doc.push({
       x: r.left - workRect.left, y: r.top - workRect.top,
       right: r.right - workRect.left, bottom: r.bottom - workRect.top,
     });
@@ -1130,9 +1455,9 @@ export function getLinkAnchorRects() {
 
   document.querySelectorAll('.code-link-highlight').forEach(el => {
     const linkId = Number(el.dataset.linkId);
+    if (!linkId) return;
     const r = el.getBoundingClientRect();
-    if (!byLink.has(linkId)) byLink.set(linkId, { pdf: [], code: null });
-    byLink.get(linkId).code = {
+    getOrCreate(linkId).code = {
       x: r.left - workRect.left, y: r.top - workRect.top,
       right: r.right - workRect.left, bottom: r.bottom - workRect.top,
     };
@@ -1145,8 +1470,7 @@ export function getLinkAnchorRects() {
     const r = el.getBoundingClientRect();
     const filename = el.dataset.relPath || el.childNodes[0]?.textContent?.trim() || '';
     for (const linkId of ids) {
-      if (!byLink.has(linkId)) byLink.set(linkId, { pdf: [], code: null });
-      const entry = byLink.get(linkId);
+      const entry = getOrCreate(linkId);
       if (!entry.code) {
         entry.code = {
           x: r.left - workRect.left, y: r.top - workRect.top,
@@ -1162,25 +1486,40 @@ export function getLinkAnchorRects() {
   const codePanelRect = codePanel ? codePanel.getBoundingClientRect() : null;
   const panelTop = codePanelRect ? codePanelRect.top - workRect.top : 0;
   const panelBottom = codePanelRect ? codePanelRect.bottom - workRect.top : workRect.height;
-
   const workH = workRect.height;
+
   const out = [];
   for (const [linkId, entry] of byLink.entries()) {
-    if (entry.pdf.length === 0 || !entry.code) continue;
-    const visiblePdf = entry.pdf.filter(r => r.bottom > 0 && r.y < workH);
-    if (visiblePdf.length === 0) continue;
-    const pdfMinY = Math.min(...visiblePdf.map(r => r.y));
-    const pdfMaxY = Math.max(...visiblePdf.map(r => r.bottom));
-    const pdfX = Math.max(...visiblePdf.map(r => r.right));
-    const pdfY = (pdfMinY + pdfMaxY) / 2;
+    if (!entry.code) continue;
     const cr = entry.code;
     let codeY = (cr.y + cr.bottom) / 2;
-    const codeX = entry.isTree ? cr.x : cr.x;
+    const codeX = cr.x;
     if (!entry.isTree && codePanelRect) {
       codeY = Math.max(panelTop + 4, Math.min(panelBottom - 4, codeY));
     }
     const codeVisible = codeY > panelTop && codeY < panelBottom;
-    out.push({ link_id: linkId, pdf_x: pdfX, pdf_y: pdfY, code_x: codeX, code_y: codeY, pdf_visible: true, code_visible: codeVisible, is_tree: entry.isTree || false, filename: entry.filename || '' });
+
+    if (entry.pdf.length > 0) {
+      const visiblePdf = entry.pdf.filter(r => r.bottom > 0 && r.y < workH);
+      if (visiblePdf.length > 0) {
+        const pdfMinY = Math.min(...visiblePdf.map(r => r.y));
+        const pdfMaxY = Math.max(...visiblePdf.map(r => r.bottom));
+        const pdfX = Math.max(...visiblePdf.map(r => r.right));
+        const pdfY = (pdfMinY + pdfMaxY) / 2;
+        out.push({ link_id: linkId, pdf_x: pdfX, pdf_y: pdfY, code_x: codeX, code_y: codeY, pdf_visible: true, code_visible: codeVisible, is_tree: entry.isTree || false, filename: entry.filename || '', origin_kind: 'paper' });
+      }
+    }
+
+    if (entry.doc.length > 0) {
+      const visibleDoc = entry.doc.filter(r => r.bottom > 0 && r.y < workH);
+      if (visibleDoc.length > 0) {
+        const docMinY = Math.min(...visibleDoc.map(r => r.y));
+        const docMaxY = Math.max(...visibleDoc.map(r => r.bottom));
+        const docX = Math.max(...visibleDoc.map(r => r.right));
+        const docY = (docMinY + docMaxY) / 2;
+        out.push({ link_id: linkId, pdf_x: docX, pdf_y: docY, code_x: codeX, code_y: codeY, pdf_visible: true, code_visible: codeVisible, is_tree: entry.isTree || false, filename: entry.filename || '', origin_kind: 'doc' });
+      }
+    }
   }
   return JSON.stringify(out);
 }
@@ -1199,6 +1538,24 @@ export function setupSplineTooltip(overlayId, tooltipId) {
       pdfRoot?.querySelectorAll(`.link-char-highlight[data-link-id="${id}"]`).forEach(el => {
         el.classList.toggle('spline-hover', on);
       });
+    }
+  }
+
+  function highlightDocAnchors(linkIds, on) {
+    if (!Array.isArray(linkIds) || linkIds.length === 0) return;
+    for (const id of linkIds) {
+      document.querySelectorAll(`.doc-link-highlight[data-link-id="${id}"]`).forEach(el => {
+        el.classList.toggle('spline-hover', on);
+      });
+    }
+  }
+
+  function dispatchAnchorHighlight(g, linkIds, on) {
+    const kind = g?.dataset?.originKind || 'paper';
+    if (kind === 'doc') {
+      highlightDocAnchors(linkIds, on);
+    } else {
+      highlightPdfAnchors(linkIds, on);
     }
   }
 
@@ -1328,7 +1685,7 @@ export function setupSplineTooltip(overlayId, tooltipId) {
     if (activeGroup) {
       highlightGroup(activeGroup, false);
       const prevLinks = (() => { try { return JSON.parse(activeGroup.dataset.linksJson || '[]'); } catch { return []; } })();
-      highlightPdfAnchors(prevLinks.map(l => l.id).filter(Boolean), false);
+      dispatchAnchorHighlight(activeGroup, prevLinks.map(l => l.id).filter(Boolean), false);
     }
     activeGroup = g;
     if (!g) { tooltip.style.display = 'none'; return; }
@@ -1360,7 +1717,7 @@ export function setupSplineTooltip(overlayId, tooltipId) {
     }
     tooltip.innerHTML = html;
     tooltip.style.display = 'block';
-    highlightPdfAnchors(links.map(l => l.id).filter(Boolean), true);
+    dispatchAnchorHighlight(g, links.map(l => l.id).filter(Boolean), true);
   });
 
   overlay.addEventListener('mousemove', (e) => {
@@ -1381,7 +1738,7 @@ export function setupSplineTooltip(overlayId, tooltipId) {
     if (to !== activeGroup) {
       highlightGroup(activeGroup, false);
       const prevLinks = (() => { try { return JSON.parse(activeGroup?.dataset.linksJson || '[]'); } catch { return []; } })();
-      highlightPdfAnchors(prevLinks.map(l => l.id).filter(Boolean), false);
+      dispatchAnchorHighlight(activeGroup, prevLinks.map(l => l.id).filter(Boolean), false);
       activeGroup = null;
       tooltip.style.display = 'none';
     }

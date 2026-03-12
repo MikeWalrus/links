@@ -143,7 +143,10 @@ If origin is Code:\n\
 #[cfg(feature = "server")]
 const DOC_ANCHOR_RULES: &str = "\
 If origin is Doc:\n\
-- The line/col in the instruction already locate the selection in the documentation file.\n\
+- The instruction includes \"File: <path>\" giving the exact documentation file path.\n\
+- Use that path to read the file with shell when needed.\n\
+- The line/col in the instruction already locate the selection in that file; use them as-is.\n\
+- Set rel_path to the exact path given after \"File: \" in the instruction.\n\
 - display_text should be the full selected sentence or heading.";
 
 // ── tool definitions ──────────────────────────────────────────────────────────

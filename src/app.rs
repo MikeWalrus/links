@@ -17,8 +17,10 @@ use crate::js_bridge::{
     js_create_pdf_object_url, js_get_link_anchor_rects, js_get_results_payload,
     js_get_selection_line_columns, js_render_highlighted_code, js_render_pdf,
     js_resolve_agent_selection_to_highlights, js_set_agent_highlighted_token_indexes,
-    js_set_agent_task_indicators, js_set_debug_mode, js_set_highlighted_token_indexes,
-    js_set_link_pdf_char_highlights, js_setup_spline_tooltip,
+    js_apply_doc_link_highlights, js_clear_doc_link_highlights, js_get_doc_click_context,
+    js_set_agent_task_indicators, js_set_debug_mode, js_set_doc_agent_highlight,
+    js_set_doc_task_indicators, js_set_highlighted_token_indexes, js_set_link_pdf_char_highlights,
+    js_setup_spline_tooltip,
 };
 use crate::paper_code_links::{load_links, load_proposal_sets, save_proposal_set};
 use crate::server::{
@@ -51,7 +53,11 @@ struct LinkAnchorRect {
     is_tree: bool,
     #[serde(default)]
     filename: String,
+    #[serde(default = "default_paper_kind")]
+    origin_kind: String,
 }
+
+fn default_paper_kind() -> String { "paper".to_string() }
 
 #[derive(Clone, Debug)]
 struct SplinePath {
@@ -64,6 +70,7 @@ struct SplinePath {
     filename: String,
     // (id, matches, note) for each link represented by this spline
     links_info: Vec<(u64, bool, String)>,
+    origin_kind: String,
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +83,17 @@ struct QueuedAgentTask {
     col_start: usize,
     line_end: usize,
     col_end: usize,
+    origin_kind: String,
+    origin_rel_path: String,
+}
+
+#[derive(serde::Deserialize)]
+struct DocClickContext {
+    line_start: usize,
+    col_start: usize,
+    line_end: usize,
+    col_end: usize,
+    display_text: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -162,6 +180,7 @@ fn build_spline_paths(rects: &[LinkAnchorRect], links: &[crate::types::Link]) ->
                 is_tree: false,
                 filename: String::new(),
                 links_info: vec![(link.id, link.matches, link.note.clone())],
+                origin_kind: r.origin_kind.clone(),
             });
         }
     }
@@ -198,6 +217,7 @@ fn build_spline_paths(rects: &[LinkAnchorRect], links: &[crate::types::Link]) ->
             is_tree: true,
             filename: r.filename.clone(),
             links_info,
+            origin_kind: r.origin_kind.clone(),
         });
     }
 
@@ -221,14 +241,16 @@ pub fn App() -> Element {
     let sentence_models = use_signal(|| HashMap::<u32, PageSentenceModel>::new());
     let active_sentence = use_signal(|| HashMap::<u32, usize>::new());
     let mut status = use_signal(|| "Load a paper and click text to discover links.".to_string());
-    let selected_sentence = use_signal(String::new);
-    let selection_instruction = use_signal(String::new);
+    let mut selected_sentence = use_signal(String::new);
+    let mut selection_instruction = use_signal(String::new);
     let mut sentence_popup_open = use_signal(|| false);
-    let sentence_popup_page = use_signal(|| 0_u32);
-    let sentence_popup_line_start = use_signal(|| 1_usize);
-    let sentence_popup_col_start = use_signal(|| 1_usize);
-    let sentence_popup_line_end = use_signal(|| 1_usize);
-    let sentence_popup_col_end = use_signal(|| 1_usize);
+    let mut sentence_popup_page = use_signal(|| 0_u32);
+    let mut sentence_popup_line_start = use_signal(|| 1_usize);
+    let mut sentence_popup_col_start = use_signal(|| 1_usize);
+    let mut sentence_popup_line_end = use_signal(|| 1_usize);
+    let mut sentence_popup_col_end = use_signal(|| 1_usize);
+    let mut sentence_popup_origin_kind = use_signal(|| "Paper".to_string());
+    let mut sentence_popup_origin_rel_path = use_signal(String::new);
     let mut active_proposal_request_id = use_signal(|| None::<u64>);
     let mut popup_action = use_signal(|| "discover".to_string());
     let mut custom_instruction = use_signal(String::new);
@@ -261,6 +283,7 @@ pub fn App() -> Element {
     let websocket_handle = use_signal(|| None::<WebSocket>);
     let mut pdf_render_epoch = use_signal(|| 0_u64);
     let mut code_render_epoch = use_signal(|| 0_u64);
+    let mut doc_render_epoch = use_signal(|| 0_u64);
     let link_spline_paths = use_signal(Vec::<SplinePath>::new);
     let scroll_listener_handle = use_signal(|| None::<Closure<dyn FnMut()>>);
 
@@ -539,28 +562,58 @@ pub fn App() -> Element {
     {
         let active_queued_task = active_queued_task;
         let pending_tasks = pending_tasks;
+        let doc_render_epoch = doc_render_epoch;
         use_effect(move || {
             let active = active_queued_task.read().clone();
             let queue = pending_tasks.read().clone();
-            let mut indicators = Vec::<serde_json::Value>::new();
-            if let Some(t) = active {
-                indicators.push(serde_json::json!({
-                    "req_id": t.req_id,
-                    "line_start": t.line_start, "col_start": t.col_start,
-                    "line_end": t.line_end, "col_end": t.col_end,
-                    "status": "active", "queue_pos": 1
-                }));
+            let _doc_epoch = *doc_render_epoch.read();
+            let mut paper_indicators = Vec::<serde_json::Value>::new();
+            let mut doc_indicators = Vec::<serde_json::Value>::new();
+            let mut paper_pos = 1u64;
+            let mut doc_pos = 1u64;
+            if let Some(ref t) = active {
+                if t.origin_kind == "Paper" {
+                    paper_indicators.push(serde_json::json!({
+                        "req_id": t.req_id,
+                        "line_start": t.line_start, "col_start": t.col_start,
+                        "line_end": t.line_end, "col_end": t.col_end,
+                        "status": "active", "queue_pos": paper_pos
+                    }));
+                    paper_pos += 1;
+                } else if t.origin_kind == "Doc" {
+                    doc_indicators.push(serde_json::json!({
+                        "req_id": t.req_id,
+                        "line_start": t.line_start, "col_start": t.col_start,
+                        "line_end": t.line_end, "col_end": t.col_end,
+                        "status": "active", "queue_pos": doc_pos
+                    }));
+                    doc_pos += 1;
+                }
             }
-            for (i, t) in queue.iter().enumerate() {
-                indicators.push(serde_json::json!({
-                    "req_id": t.req_id,
-                    "line_start": t.line_start, "col_start": t.col_start,
-                    "line_end": t.line_end, "col_end": t.col_end,
-                    "status": "queued", "queue_pos": i + 2
-                }));
+            for t in queue.iter() {
+                if t.origin_kind == "Paper" {
+                    paper_indicators.push(serde_json::json!({
+                        "req_id": t.req_id,
+                        "line_start": t.line_start, "col_start": t.col_start,
+                        "line_end": t.line_end, "col_end": t.col_end,
+                        "status": "queued", "queue_pos": paper_pos
+                    }));
+                    paper_pos += 1;
+                } else if t.origin_kind == "Doc" {
+                    doc_indicators.push(serde_json::json!({
+                        "req_id": t.req_id,
+                        "line_start": t.line_start, "col_start": t.col_start,
+                        "line_end": t.line_end, "col_end": t.col_end,
+                        "status": "queued", "queue_pos": doc_pos
+                    }));
+                    doc_pos += 1;
+                }
             }
-            if let Ok(json) = serde_json::to_string(&indicators) {
+            if let Ok(json) = serde_json::to_string(&paper_indicators) {
                 let _ = js_set_agent_task_indicators(json);
+            }
+            if let Ok(json) = serde_json::to_string(&doc_indicators) {
+                let _ = js_set_doc_task_indicators(json);
             }
         });
     }
@@ -768,6 +821,13 @@ pub fn App() -> Element {
                                             let Some(origin) = proposal.origin.as_ref() else {
                                                 continue;
                                             };
+                                            if origin.kind == "Doc" {
+                                                let _ = js_set_doc_agent_highlight(
+                                                    origin.line_start.max(1) as usize,
+                                                    origin.line_end.max(1) as usize,
+                                                );
+                                                continue;
+                                            }
                                             if origin.kind != "Paper" {
                                                 continue;
                                             }
@@ -937,6 +997,8 @@ pub fn App() -> Element {
         let mut sentence_popup_col_start = sentence_popup_col_start;
         let mut sentence_popup_line_end = sentence_popup_line_end;
         let mut sentence_popup_col_end = sentence_popup_col_end;
+        let mut sentence_popup_origin_kind = sentence_popup_origin_kind;
+        let mut sentence_popup_origin_rel_path = sentence_popup_origin_rel_path;
         let mut custom_instruction = custom_instruction;
         let mut popup_action = popup_action;
 
@@ -1009,6 +1071,8 @@ pub fn App() -> Element {
                     sentence_popup_col_start.set(col_start);
                     sentence_popup_line_end.set(line_end);
                     sentence_popup_col_end.set(col_end);
+                    sentence_popup_origin_kind.set("Paper".to_string());
+                    sentence_popup_origin_rel_path.set(String::new());
                     popup_action.set("discover".to_string());
                     custom_instruction.set(String::new());
                     sentence_popup_open.set(true);
@@ -1089,19 +1153,24 @@ pub fn App() -> Element {
     {
         let links = links;
         let selected_code_file = selected_code_file;
+        let selected_doc_file = selected_doc_file;
         let pdf_render_epoch = pdf_render_epoch;
         let code_render_epoch = code_render_epoch;
+        let doc_render_epoch = doc_render_epoch;
         let collapsed_dirs = collapsed_dirs;
         let mut link_spline_paths = link_spline_paths;
         use_effect(move || {
             let links_snap = links.read().clone();
             let code_file = selected_code_file.read().clone();
+            let doc_file = selected_doc_file.read().clone();
             let _epoch = *pdf_render_epoch.read();
             let _code_epoch = *code_render_epoch.read();
+            let _doc_epoch = *doc_render_epoch.read();
             let _collapsed = collapsed_dirs.read();
 
             js_clear_link_highlights();
             js_clear_code_link_highlights();
+            js_clear_doc_link_highlights();
 
             // PDF highlights: pass line/col/text per link to JS for char-based rendering
             let pdf_highlights: Vec<serde_json::Value> = links_snap
@@ -1158,6 +1227,36 @@ pub fn App() -> Element {
                 }
             }
 
+            // Doc highlights for current doc file
+            if !doc_file.is_empty() {
+                let doc_highlights: Vec<serde_json::Value> = links_snap
+                    .iter()
+                    .flat_map(|l| {
+                        let color = link_color(l.id);
+                        let id = l.id;
+                        let doc_file_clone = doc_file.clone();
+                        [&l.a, &l.b].into_iter().filter_map(move |a| {
+                            if let Anchor::Doc(d) = a {
+                                if d.rel_path == doc_file_clone {
+                                    return Some(serde_json::json!({
+                                        "line_start": d.line_start,
+                                        "line_end": d.line_end,
+                                        "color": color,
+                                        "link_id": id,
+                                    }));
+                                }
+                            }
+                            None
+                        })
+                    })
+                    .collect();
+                if !doc_highlights.is_empty() {
+                    if let Ok(json) = serde_json::to_string(&doc_highlights) {
+                        let _ = js_apply_doc_link_highlights(json);
+                    }
+                }
+            }
+
             // Update spline paths
             let rects_json = js_get_link_anchor_rects();
             if let Ok(rects) = serde_json::from_str::<Vec<LinkAnchorRect>>(&rects_json) {
@@ -1180,7 +1279,7 @@ pub fn App() -> Element {
             });
             if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
                 let cb = closure.as_ref().unchecked_ref();
-                for id in ["pdf-root", "code-view"] {
+                for id in ["pdf-root", "code-view", "doc-view-pre"] {
                     if let Some(el) = doc.get_element_by_id(id) {
                         let _ = el.add_event_listener_with_callback("scroll", cb);
                     }
@@ -1256,8 +1355,10 @@ pub fn App() -> Element {
 
     let svg_content = {
         let paths = link_spline_paths.read();
+        let current_kind = if *left_panel_tab.read() == "docs" { "doc" } else { "paper" };
         let path_els: String = paths
             .iter()
+            .filter(|p| p.origin_kind == current_kind)
             .map(|p| {
                 let d = bezier_d(p.pdf_x, p.pdf_y, p.code_x, p.code_y);
                 let (vis_w, hit_w) = if p.is_tree { (3.0_f32, 18_u32) } else { (2.0_f32, 14_u32) };
@@ -1317,8 +1418,9 @@ pub fn App() -> Element {
                 } else {
                     format!(r#" stroke-dasharray="{dash}""#)
                 };
+                let origin_kind_safe = p.origin_kind.as_str();
                 format!(
-                    r#"<g data-is-tree="{is_tree_str}" data-match-state="{match_state_str}" data-pdf-y="{:.1}" data-filename="{filename_safe}" data-links-json="{links_json_safe}"><path d="{d}" stroke="{stroke_color}" stroke-width="{vis_w}" fill="none" opacity="{opacity}"{dash_attr} pointer-events="none"/>{marker}<path d="{d}" stroke="transparent" stroke-width="{hit_w}" fill="none" pointer-events="stroke" style="cursor:help"/></g>"#,
+                    r#"<g data-is-tree="{is_tree_str}" data-match-state="{match_state_str}" data-pdf-y="{:.1}" data-filename="{filename_safe}" data-links-json="{links_json_safe}" data-origin-kind="{origin_kind_safe}"><path d="{d}" stroke="{stroke_color}" stroke-width="{vis_w}" fill="none" opacity="{opacity}"{dash_attr} pointer-events="none"/>{marker}<path d="{d}" stroke="transparent" stroke-width="{hit_w}" fill="none" pointer-events="stroke" style="cursor:help"/></g>"#,
                     p.pdf_y
                 )
             })
@@ -1480,7 +1582,11 @@ pub fn App() -> Element {
                             }
                         }
                         p { class: "proposal-meta",
-                            "Page {sentence_popup_page.read()}, lines {sentence_popup_line_start.read()}:{sentence_popup_col_start.read()}-{sentence_popup_line_end.read()}:{sentence_popup_col_end.read()}"
+                            if *sentence_popup_origin_kind.read() == "Paper" {
+                                "Page {sentence_popup_page.read()}, lines {sentence_popup_line_start.read()}:{sentence_popup_col_start.read()}-{sentence_popup_line_end.read()}:{sentence_popup_col_end.read()}"
+                            } else {
+                                "{sentence_popup_origin_rel_path.read()}, lines {sentence_popup_line_start.read()}:{sentence_popup_col_start.read()}-{sentence_popup_line_end.read()}:{sentence_popup_col_end.read()}"
+                            }
                         }
                         if total_sets > 0 {
                             div { class: "proposal-actions",
@@ -1616,6 +1722,8 @@ pub fn App() -> Element {
                                         col_start,
                                         line_end,
                                         col_end,
+                                        origin_kind: sentence_popup_origin_kind.read().clone(),
+                                        origin_rel_path: sentence_popup_origin_rel_path.read().clone(),
                                     };
 
                                     sentence_popup_open.set(false);
@@ -1826,6 +1934,8 @@ pub fn App() -> Element {
                                                     Ok(resp) => {
                                                         let len = resp.content.len();
                                                         documentation_content.set(resp.content);
+                                                        let next = doc_render_epoch.peek().wrapping_add(1);
+                                                        doc_render_epoch.set(next);
                                                         status.set(format!("Loaded documentation {} ({} bytes)", short_path_label(&path_for_task), len));
                                                     }
                                                     Err(err) => {
@@ -1840,7 +1950,58 @@ pub fn App() -> Element {
                                 }
                             }
                         }
-                        pre { class: "doc-view", "{documentation_content.read()}" }
+                        pre {
+                            class: "doc-view",
+                            id: "doc-view-pre",
+                            onclick: move |_| {
+                                let file = selected_doc_file.read().clone();
+                                if file.is_empty() { return; }
+                                match js_get_doc_click_context("doc-view-pre".to_string()) {
+                                    Ok(val) => {
+                                        let ctx: DocClickContext = match serde_wasm_bindgen::from_value(val) {
+                                            Ok(v) => v,
+                                            Err(_) => return,
+                                        };
+                                        if ctx.display_text.trim().is_empty() { return; }
+                                        let display_label = short_path_label(&file);
+                                        let origin_ref = format!("File: {}", file);
+                                        let selection_coords = SelectionLineColumns {
+                                            line_start: ctx.line_start,
+                                            col_start: ctx.col_start,
+                                            line_end: ctx.line_end,
+                                            col_end: ctx.col_end,
+                                            char_start: 0,
+                                            char_end: 0,
+                                        };
+                                        let instruction = build_selection_instruction(
+                                            "link_discovery",
+                                            "Doc",
+                                            &origin_ref,
+                                            Some(&selection_coords),
+                                            &ctx.display_text,
+                                        );
+                                        selected_sentence.set(ctx.display_text.clone());
+                                        selection_instruction.set(instruction);
+                                        sentence_popup_page.set(0);
+                                        sentence_popup_line_start.set(ctx.line_start);
+                                        sentence_popup_col_start.set(ctx.col_start);
+                                        sentence_popup_line_end.set(ctx.line_end);
+                                        sentence_popup_col_end.set(ctx.col_end);
+                                        sentence_popup_origin_kind.set("Doc".to_string());
+                                        sentence_popup_origin_rel_path.set(file.clone());
+                                        popup_action.set("discover".to_string());
+                                        custom_instruction.set(String::new());
+                                        sentence_popup_open.set(true);
+                                        status.set(format!(
+                                            "Selected doc paragraph from {}. Choose an action in the popup.",
+                                            display_label
+                                        ));
+                                    }
+                                    Err(_) => {}
+                                }
+                            },
+                            "{documentation_content.read()}"
+                        }
                     }
                 }
                 div { class: "panel panel-code",
